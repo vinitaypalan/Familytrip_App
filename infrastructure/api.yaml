@@ -1,0 +1,434 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: FamilyTrip HTTP API, Cognito JWT authorizer, API Lambda, scoped IAM and alarms.
+Parameters:
+  EnvironmentName:
+    Type: String
+    AllowedPattern: "^[a-z][a-z0-9-]{0,9}$"
+  UserPoolId:
+    Type: String
+  UserPoolClientId:
+    Type: String
+  SesFromAddress:
+    Type: String
+  SesSenderIdentityArn:
+    Type: String
+  DataTableName:
+    Type: String
+  DataTableArn:
+    Type: String
+  DocumentsBucketName:
+    Type: String
+  DocumentsBucketArn:
+    Type: String
+  FrontendOrigin:
+    Type: String
+    AllowedPattern: "^https://[a-zA-Z0-9.-]+$"
+  ApiCodeS3BucketName:
+    Type: String
+  ApiCodeS3Key:
+    Type: String
+  LogRetentionInDays:
+    Type: Number
+    Default: 90
+    AllowedValues:
+      - 30
+      - 60
+      - 90
+      - 120
+      - 180
+      - 365
+  ApiThrottleRateLimit:
+    Type: Number
+    Default: 50
+    MinValue: 1
+    MaxValue: 10000
+  ApiThrottleBurstLimit:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    MaxValue: 5000
+Conditions:
+  IsDevelopment: !Equals
+    - !Ref EnvironmentName
+    - dev
+Resources:
+  InvitationHmacSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub familytrip/${EnvironmentName}/invitation-hmac
+      Description: HMAC key for household invitation email locks.
+      GenerateSecretString:
+        SecretStringTemplate: "{}"
+        GenerateStringKey: key
+        PasswordLength: 64
+        ExcludePunctuation: true
+      Tags:
+        - Key: Project
+          Value: FamilyTrip
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  ApiLambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: !Sub /aws/lambda/familytrip-${EnvironmentName}-api
+      RetentionInDays: !Ref LogRetentionInDays
+      Tags:
+        - Key: Project
+          Value: FamilyTrip
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: !Sub /aws/http-api/familytrip-${EnvironmentName}
+      RetentionInDays: !Ref LogRetentionInDays
+      Tags:
+        - Key: Project
+          Value: FamilyTrip
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  ApiExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub familytrip-${EnvironmentName}-api
+      PermissionsBoundary: !If
+        - IsDevelopment
+        - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/FamilyTripDevApiExecutionBoundary
+        - !Ref AWS::NoValue
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - lambda.amazonaws.com
+            Action:
+              - sts:AssumeRole
+      Policies:
+        - PolicyName: familytrip-api-data-and-private-objects
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: QueryAndMutateFamilyTripTable
+                Effect: Allow
+                Action:
+                  - dynamodb:ConditionCheckItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:Query
+                  - dynamodb:UpdateItem
+                Resource:
+                  - !Ref DataTableArn
+                  - !Sub "${DataTableArn}/index/*"
+              - Sid: ReadInvitationHmacSecret
+                Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref InvitationHmacSecret
+              - Sid: SendInvitationsFromApprovedIdentity
+                Effect: Allow
+                Action:
+                  - ses:SendEmail
+                Resource: !Ref SesSenderIdentityArn
+              - Sid: AuthorisePrivateDocumentObjects
+                Effect: Allow
+                Action:
+                  - s3:DeleteObjectVersion
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub "${DocumentsBucketArn}/documents/*"
+              - Sid: CheckPrivateDocumentObjectExistence
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !Ref DocumentsBucketArn
+                Condition:
+                  StringLike:
+                    s3:prefix:
+                      - documents/*
+              - Sid: ListPrivateDocumentVersionsForDeletion
+                Effect: Allow
+                Action:
+                    - s3:ListBucketVersions
+                Resource: !Ref DocumentsBucketArn
+                Condition:
+                    StringLike:
+                      s3:prefix:
+                        - documents/*
+              - Sid: WriteOnlyToApiLogGroup
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/familytrip-${EnvironmentName}-api:*
+      Tags:
+        - Key: Project
+          Value: FamilyTrip
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  ApiFunction:
+    Type: AWS::Lambda::Function
+    DependsOn:
+      - ApiLambdaLogGroup
+    Properties:
+      FunctionName: !Sub familytrip-${EnvironmentName}-api
+      Description: FamilyTrip API dispatcher; application package is supplied separately.
+      Runtime: nodejs26.x
+      Handler: dist/index.handler
+      PackageType: Zip
+      Code:
+        S3Bucket: !Ref ApiCodeS3BucketName
+        S3Key: !Ref ApiCodeS3Key
+      Role: !GetAtt ApiExecutionRole.Arn
+      MemorySize: 512
+      Timeout: 15
+      Environment:
+        Variables:
+          DYNAMODB_TABLE_NAME: !Ref DataTableName
+          INVITATION_HMAC_SECRET_ARN: !Ref InvitationHmacSecret
+          SES_FROM_ADDRESS: !Ref SesFromAddress
+          SES_SENDER_IDENTITY_ARN: !Ref SesSenderIdentityArn
+          FRONTEND_BASE_URL: !Ref FrontendOrigin
+          DOCUMENTS_BUCKET_NAME: !Ref DocumentsBucketName
+          DOCUMENT_MAX_SIZE_BYTES: "10485760"
+          LOG_LEVEL: info
+      Tags:
+        - Key: Project
+          Value: FamilyTrip
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub familytrip-${EnvironmentName}-http
+      Description: FamilyTrip protected v1 API.
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowCredentials: false
+        AllowHeaders:
+          - authorization
+          - content-type
+        AllowMethods:
+          - GET
+          - POST
+          - PATCH
+          - DELETE
+          - OPTIONS
+        AllowOrigins: !If
+          - IsDevelopment
+          - - !Ref FrontendOrigin
+            - http://localhost:5173
+          - - !Ref FrontendOrigin
+        ExposeHeaders:
+          - x-amzn-requestid
+        MaxAge: 600
+      Tags:
+        Project: FamilyTrip
+        Environment: !Ref EnvironmentName
+
+  CognitoJwtAuthorizer:
+    Type: AWS::ApiGatewayV2::Authorizer
+    Properties:
+      ApiId: !Ref HttpApi
+      Name: !Sub familytrip-${EnvironmentName}-cognito-jwt
+      AuthorizerType: JWT
+      IdentitySource:
+        - $request.header.Authorization
+      JwtConfiguration:
+        Audience:
+          - !Ref UserPoolClientId
+        Issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPoolId}
+
+  ApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationMethod: POST
+      IntegrationUri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ApiFunction.Arn}/invocations
+      PayloadFormatVersion: "2.0"
+      TimeoutInMillis: 10000
+
+  ProtectedApiRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "ANY /v1/{proxy+}"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref CognitoJwtAuthorizer
+      Target: !Join
+        - /
+        - - integrations
+          - !Ref ApiIntegration
+
+  OptionsApiRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "OPTIONS /v1/{proxy+}"
+      AuthorizationType: NONE
+      Target: !Join
+        - /
+        - - integrations
+          - !Ref ApiIntegration
+
+  ApiInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt ApiFunction.Arn
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*/v1/*
+
+  ApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    DependsOn:
+      - ProtectedApiRoute
+      - OptionsApiRoute
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: $default
+      AutoDeploy: true
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        Format: '{"requestId":"$context.requestId","routeKey":"$context.routeKey","status":"$context.status","responseLength":"$context.responseLength"}'
+      DefaultRouteSettings:
+        DetailedMetricsEnabled: false
+        ThrottlingBurstLimit: !Ref ApiThrottleBurstLimit
+        ThrottlingRateLimit: !Ref ApiThrottleRateLimit
+
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub familytrip-${EnvironmentName}-api-5xx
+      AlarmDescription: HTTP API returned repeated 5xx responses; inspect sanitised API and Lambda logs.
+      Namespace: AWS/ApiGateway
+      MetricName: 5XXError
+      Dimensions:
+        - Name: ApiId
+          Value: !Ref HttpApi
+        - Name: Stage
+          Value: $default
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      Tags:
+        - Key: Project
+          Value: FamilyTrip
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  ApiLambdaErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub familytrip-${EnvironmentName}-api-lambda-errors
+      AlarmDescription: API Lambda invocation errors persisted across two periods.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ApiFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      Tags:
+        - Key: Project
+          Value: FamilyTrip
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  ApiLambdaThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub familytrip-${EnvironmentName}-api-lambda-throttles
+      AlarmDescription: API Lambda invocations were throttled.
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ApiFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      Tags:
+        - Key: Project
+          Value: FamilyTrip
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  DataReadThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub familytrip-${EnvironmentName}-data-read-throttles
+      AlarmDescription: DynamoDB read requests were throttled.
+      Namespace: AWS/DynamoDB
+      MetricName: ReadThrottleEvents
+      Dimensions:
+        - Name: TableName
+          Value: !Ref DataTableName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      Tags:
+        - Key: Project
+          Value: FamilyTrip
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  DataWriteThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub familytrip-${EnvironmentName}-data-write-throttles
+      AlarmDescription: DynamoDB write requests were throttled.
+      Namespace: AWS/DynamoDB
+      MetricName: WriteThrottleEvents
+      Dimensions:
+        - Name: TableName
+          Value: !Ref DataTableName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      Tags:
+        - Key: Project
+          Value: FamilyTrip
+        - Key: Environment
+          Value: !Ref EnvironmentName
+Outputs:
+  ApiId:
+    Value: !Ref HttpApi
+  ApiEndpoint:
+    Description: Default HTTPS endpoint for the protected FamilyTrip HTTP API.
+    Value: !GetAtt HttpApi.ApiEndpoint
+  ApiFunctionName:
+    Value: !Ref ApiFunction
+  ApiFunctionRoleArn:
+    Value: !GetAtt ApiExecutionRole.Arn
