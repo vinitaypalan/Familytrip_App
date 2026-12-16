@@ -422,6 +422,142 @@ Resources:
           Value: FamilyTrip
         - Key: Environment
           Value: !Ref EnvironmentName
+
+  CleanupLambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: !Sub /aws/lambda/familytrip-${EnvironmentName}-cleanup
+      RetentionInDays: !Ref LogRetentionInDays
+      Tags:
+        - Key: Project
+          Value: FamilyTrip
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  CleanupExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub familytrip-${EnvironmentName}-cleanup
+      PermissionsBoundary: !If
+        - IsDevelopment
+        - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/FamilyTripDevApiExecutionBoundary
+        - !Ref AWS::NoValue
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - lambda.amazonaws.com
+            Action:
+              - sts:AssumeRole
+      Policies:
+        - PolicyName: familytrip-cleanup-permissions
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: QueryAndDeleteHouseholdRecords
+                Effect: Allow
+                Action:
+                  - dynamodb:Query
+                  - dynamodb:BatchGetItem
+                  - dynamodb:BatchWriteItem
+                  - dynamodb:UpdateItem
+                Resource:
+                  - !Ref DataTableArn
+                  - !Sub "${DataTableArn}/index/*"
+              - Sid: DeleteDocumentObjects
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:DeleteObject
+                Resource: !Sub "${DocumentsBucketArn}/documents/*"
+              - Sid: ListDocumentObjectsForDeletion
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !Ref DocumentsBucketArn
+                Condition:
+                  StringLike:
+                    s3:prefix:
+                      - documents/*
+              - Sid: WriteCleanupLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/familytrip-${EnvironmentName}-cleanup:*
+      Tags:
+        - Key: Project
+          Value: FamilyTrip
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  CleanupFunction:
+    Type: AWS::Lambda::Function
+    DependsOn:
+      - CleanupLambdaLogGroup
+    Properties:
+      FunctionName: !Sub familytrip-${EnvironmentName}-cleanup
+      Description: Scheduled cleanup of expired household deletions.
+      Runtime: nodejs26.x
+      Handler: dist/cleanup.handler
+      PackageType: Zip
+      Code:
+        S3Bucket: !Ref ApiCodeS3BucketName
+        S3Key: !Ref ApiCodeS3Key
+      Role: !GetAtt CleanupExecutionRole.Arn
+      MemorySize: 512
+      Timeout: 900
+      Environment:
+        Variables:
+          DYNAMODB_TABLE_NAME: !Ref DataTableName
+          DOCUMENTS_BUCKET_NAME: !Ref DocumentsBucketName
+          LOG_LEVEL: info
+      Tags:
+        - Key: Project
+          Value: FamilyTrip
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  CleanupScheduleRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub familytrip-${EnvironmentName}-cleanup-schedule
+      Description: Trigger household deletion cleanup every hour.
+      ScheduleExpression: rate(1 hour)
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt CleanupFunction.Arn
+          Id: FamilyTripCleanupTarget
+          Input: '{"action":"purgeExpiredHouseholds"}'
+          RetryPolicy:
+            MaximumEventAge: 3600
+            MaximumRetryAttempts: 2
+          DeadLetterConfig:
+            Arn: !GetAtt CleanupDLQ.Arn
+
+  CleanupDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub familytrip-${EnvironmentName}-cleanup-dlq
+      MessageRetentionPeriod: 1209600
+      Tags:
+        - Key: Project
+          Value: FamilyTrip
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  CleanupInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt CleanupFunction.Arn
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt CleanupScheduleRule.Arn
+
 Outputs:
   ApiId:
     Value: !Ref HttpApi
