@@ -128,8 +128,8 @@ async function dispatch(
     assertBodyKeys(body, ["householdName", "confirmed"]);
     const householdName = parseName(body.householdName, "householdName");
     parseConfirmation(body.confirmed);
-    await service.deleteHousehold(principal, householdId, householdName);
-    return { statusCode: 202 };
+    const deletion = await service.deleteHousehold(principal, householdId, householdName);
+    return { statusCode: 202, body: deletion };
   }
   if (method === "GET" && remainder === "members") {
     return {

@@ -203,7 +203,11 @@ export class HouseholdService {
     await this.repository.leaveHousehold(principal, householdId, this.now().toISOString());
   }
 
-  async deleteHousehold(principal: Principal, householdId: string, householdName: string): Promise<void> {
+  async deleteHousehold(
+    principal: Principal,
+    householdId: string,
+    householdName: string,
+  ): Promise<{ householdId: string; deletionRequestedAt: string; deletionExpiresAt: string; message: string }> {
     await this.authoriseHousehold(principal, householdId, "OWNER");
     const household = await this.repository.getHousehold(householdId);
     if (!household || household.status !== "ACTIVE") {
@@ -212,14 +216,27 @@ export class HouseholdService {
     if (household.name !== householdName) {
       throw badRequest("Household name does not match", { householdName: "The name you entered does not match." });
     }
+    
+    const now = this.now();
+    const deletionRequestedAt = now.toISOString();
+    const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
+    const deletionExpiresAt = new Date(now.getTime() + thirtyDaysMs).toISOString();
+    
     try {
-      await this.repository.markHouseholdDeletionPending(principal, householdId, this.now().toISOString());
+      await this.repository.markHouseholdDeletionPending(principal, householdId, deletionRequestedAt);
     } catch (issue) {
       if (issue instanceof Error && "code" in issue && issue.code === "DELETION_CONFLICT") {
         throw issue;
       }
       throw issue;
     }
+    
+    return {
+      householdId,
+      deletionRequestedAt,
+      deletionExpiresAt,
+      message: "Deletion requested. The household will be permanently deleted after 30 days unless you cancel.",
+    };
   }
 
   async transferOwnership(
