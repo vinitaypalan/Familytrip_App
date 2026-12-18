@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { badRequest, conflict, forbidden, gone, notFound, serviceUnavailable } from "./errors.js";
-import type { HouseholdRepository, EmailKeyProvider, InvitationMailer } from "./repository.js";
+import type { HouseholdRepository, EmailKeyProvider } from "./repository.js";
 import type {
   Household,
   HouseholdRole,
@@ -30,13 +30,17 @@ export class HouseholdService {
   constructor(
     private readonly repository: HouseholdRepository,
     private readonly emailKeyProvider: EmailKeyProvider,
-    private readonly mailer: InvitationMailer,
     private readonly config: HouseholdServiceConfig,
     private readonly now: () => Date = () => new Date(),
   ) {}
 
   async getProfile(principal: Principal): Promise<UserProfile> {
-    await this.requireActiveProfile(principal);
+    const profile = await this.requireActiveProfile(principal);
+    // Activate any pending memberships matching the verified email
+    // This is stateless and idempotent - repeated calls find no pending records
+    if (principal.emailVerified && principal.email) {
+      await this.repository.activatePendingMemberships(principal, this.now().toISOString());
+    }
     return {
       userId: principal.sub,
       ...(principal.displayName ? { displayName: principal.displayName } : {}),
@@ -100,52 +104,38 @@ export class HouseholdService {
     if (typeof rawEmail !== "string") {
       throw badRequest("Check the email address.", { email: "Enter a valid email address." });
     }
+    // Normalize email at point (a) - when creating pending membership
     const email = normaliseEmail(rawEmail);
     const role = parseInvitationRole(rawRole);
-    const token = randomBytes(32).toString("base64url");
-    const tokenDigest = createHash("sha256").update(token).digest("hex");
+
+    // Create email lock key
     const emailKey = createHmac("sha256", await this.emailKeyProvider.getSecret())
       .update(email)
       .digest("hex");
+
     const now = this.now();
-    const invitation = await this.repository.createInvitation(principal, {
-      invitationId: randomUUID(),
-      tokenDigest,
+
+    // Create pending membership instead of token-based invitation
+    // This stores the invitation state without SES delivery
+    await this.repository.createPendingMembership(principal, {
+      householdId,
+      email,
+      normalisedEmail: email,  // point (b) - store both email and normalisedEmail
+      role,
       emailKey,
-      normalisedEmail: email,
+      createdAt: now.toISOString(),
+    });
+
+    // Return invitation response without token/URL (deprecated fields)
+    // These will not be populated as they are optional
+    return {
+      invitationId: randomUUID(),  // Generate a dummy ID for compatibility
       householdId,
       email,
       role,
-      inviterUserId: principal.sub,
-      createdAt: now.toISOString(),
+      status: "PENDING",
       expiresAt: new Date(now.getTime() + INVITATION_LIFETIME_MS).toISOString(),
-    });
-    const household = await this.repository.getHousehold(householdId);
-    if (!household || household.status !== "ACTIVE") {
-      await this.repository.revokeInvitation(
-        principal,
-        householdId,
-        invitation.invitationId,
-        this.now().toISOString(),
-        tokenDigest,
-      );
-      throw notFound();
-    }
-    const baseUrl = this.config.publicBaseUrl.replace(/\/+$/, "");
-    const invitationUrl = `${baseUrl}/invitations/accept#token=${token}`;
-    try {
-      await this.mailer.sendInvitation(email, household.name, invitationUrl);
-    } catch {
-      await this.repository.revokeInvitation(
-        principal,
-        householdId,
-        invitation.invitationId,
-        this.now().toISOString(),
-        tokenDigest,
-      );
-      throw serviceUnavailable("INVITATION_DELIVERY_FAILED", "The invitation could not be sent. Please try again.");
-    }
-    return invitation;
+    };
   }
 
   async revokeInvitation(principal: Principal, householdId: string, invitationId: string): Promise<void> {
@@ -207,7 +197,7 @@ export class HouseholdService {
     principal: Principal,
     householdId: string,
     householdName: string,
-  ): Promise<{ householdId: string; deletionRequestedAt: string; deletionExpiresAt: string; message: string }> {
+  ): Promise<{ householdId: string; message: string }> {
     await this.authoriseHousehold(principal, householdId, "OWNER");
     const household = await this.repository.getHousehold(householdId);
     if (!household || household.status !== "ACTIVE") {
@@ -218,12 +208,9 @@ export class HouseholdService {
     }
     
     const now = this.now();
-    const deletionRequestedAt = now.toISOString();
-    const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
-    const deletionExpiresAt = new Date(now.getTime() + thirtyDaysMs).toISOString();
     
     try {
-      await this.repository.markHouseholdDeletionPending(principal, householdId, deletionRequestedAt);
+      await this.repository.deleteHouseholdImmediately(principal, householdId, now.toISOString());
     } catch (issue) {
       if (issue instanceof Error && "code" in issue && issue.code === "DELETION_CONFLICT") {
         throw issue;
@@ -233,9 +220,7 @@ export class HouseholdService {
     
     return {
       householdId,
-      deletionRequestedAt,
-      deletionExpiresAt,
-      message: "Deletion requested. The household will be permanently deleted after 30 days unless you cancel.",
+      message: "Household deleted successfully.",
     };
   }
 

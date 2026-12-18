@@ -60,6 +60,25 @@ export interface InvitationResponse extends Invitation {
   invitationUrl?: string;
 }
 
+export interface PendingMembership {
+  householdId: string;
+  email: string;
+  normalisedEmail: string;
+  role: InvitationRole;
+  status: "PENDING";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreatePendingMembershipInput {
+  householdId: string;
+  email: string;
+  normalisedEmail: string;
+  role: InvitationRole;
+  emailKey: string;
+  createdAt: string;
+}
+
 export interface HouseholdWithMembership {
   household: Household;
   membership: Membership;

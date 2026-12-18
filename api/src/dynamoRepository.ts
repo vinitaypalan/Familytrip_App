@@ -10,9 +10,11 @@ import {
 } from "@aws-sdk/lib-dynamodb";
 import { badRequest, conflict, gone, notFound, serviceUnavailable } from "./errors.js";
 import type { HouseholdRepository } from "./repository.js";
+import { normaliseEmail } from "./validation.js";
 import type {
   CreateInvitationInput,
   CreateDocumentInput,
+  CreatePendingMembershipInput,
   DocumentMetadata,
   DocumentRecord,
   Household,
@@ -23,6 +25,7 @@ import type {
   Membership,
   OwnershipTransfer,
   Page,
+  PendingMembership,
   Principal,
   UserProfile,
 } from "./types.js";
@@ -619,6 +622,49 @@ export class DynamoHouseholdRepository implements HouseholdRepository {
     }
   }
 
+  async deleteHouseholdImmediately(
+    principal: Principal,
+    householdId: string,
+    now: string,
+  ): Promise<void> {
+    const pk = householdPk(householdId);
+    const sk = HOUSEHOLD_META_SK;
+
+    try {
+      await this.transact([
+        {
+          Update: {
+            TableName: this.tableName,
+            Key: { PK: pk, SK: sk },
+            UpdateExpression: `
+              SET #status = :deleted,
+                  #deletedAt = :now,
+                  #updatedAt = :now
+            `,
+            ConditionExpression: "attribute_exists(#pk) AND #status = :activeStatus",
+            ExpressionAttributeNames: {
+              "#pk": "PK",
+              "#status": "status",
+              "#deletedAt": "deletedAt",
+              "#updatedAt": "updatedAt",
+            },
+            ExpressionAttributeValues: {
+              ":deleted": "DELETED",
+              ":now": now,
+              ":activeStatus": ACTIVE,
+            },
+          },
+        },
+      ], "DELETION_CONFLICT");
+    } catch (issue) {
+      if (isConditionalFailure(issue)) {
+        // Household is not ACTIVE (already deleted, or state changed)
+        throw conflict("DELETION_CONFLICT", "The household state changed. Please try again.");
+      }
+      throw issue;
+    }
+  }
+
   async transferOwnership(
     principal: Principal,
     householdId: string,
@@ -669,6 +715,334 @@ export class DynamoHouseholdRepository implements HouseholdRepository {
   async getDocument(documentId: string): Promise<DocumentRecord | undefined> {
     const item = await this.get(documentPk(documentId), "META");
     return item ? documentRecordFromItem(item) : undefined;
+  }
+
+  /**
+   * Create a pending membership for email-based invitation without SES.
+   * Uses the existing email lock pattern to prevent concurrent duplicates.
+   * PK=HOUSEHOLD#{householdId}, SK=PENDING#{normalisedEmail}
+   * Query cost: one per invite operation (negligible).
+   */
+  async createPendingMembership(
+    principal: Principal,
+    input: CreatePendingMembershipInput,
+  ): Promise<PendingMembership> {
+    // Check no active membership exists
+    let memberCursor: string | undefined;
+    do {
+      const memberRows = await this.queryIndex(input.householdId, "MEMBER#", 100, memberCursor);
+      const members = await this.hydrate(memberRows.Items ?? []);
+      if (members.some((item) => item.status === ACTIVE && normalisedStoredEmail(item.email) === input.normalisedEmail)) {
+        throw conflict("ALREADY_A_MEMBER", "This person is already a household member.");
+      }
+      memberCursor = memberRows.LastEvaluatedKey ? encodeCursor(memberRows.LastEvaluatedKey) : undefined;
+    } while (memberCursor);
+
+    const lockKey = {
+      PK: householdPk(input.householdId),
+      SK: `INVITEEMAIL#${input.emailKey}`,
+    };
+    const existingLock = await this.get(lockKey.PK, lockKey.SK);
+
+    // Create pending membership record with PK=HOUSEHOLD#{id}, SK=PENDING#{normalisedEmail}
+    const pendingKey = {
+      PK: householdPk(input.householdId),
+      SK: `PENDING#${input.normalisedEmail}`,
+    };
+
+    const pendingItem: Item = {
+      ...pendingKey,
+      entityType: "PENDING_MEMBERSHIP",
+      householdId: input.householdId,
+      email: input.email,
+      normalisedEmail: input.normalisedEmail,
+      role: input.role,
+      status: "PENDING",
+      createdAt: input.createdAt,
+      updatedAt: input.createdAt,
+    };
+
+    // Conditionally update or create the email lock
+    const items: NonNullable<TransactWriteCommandInput["TransactItems"]> = [
+      ownerCondition(this.tableName, principal.sub, input.householdId),
+      householdActiveCondition(this.tableName, input.householdId),
+      profileActiveCondition(this.tableName, principal.sub),
+      putIfAbsent(this.tableName, pendingItem),
+    ];
+
+    if (existingLock) {
+      items.push({
+        Update: {
+          TableName: this.tableName,
+          Key: lockKey,
+          UpdateExpression: "SET pendingMembershipEmail = :email, updatedAt = :now",
+          ConditionExpression: "attribute_exists(PK)",
+          ExpressionAttributeValues: {
+            ":email": input.normalisedEmail,
+            ":now": input.createdAt,
+          },
+        },
+      });
+    } else {
+      items.push(putIfAbsent(this.tableName, {
+        ...lockKey,
+        entityType: "INVITATION_EMAIL_LOCK",
+        pendingMembershipEmail: input.normalisedEmail,
+        updatedAt: input.createdAt,
+      }));
+    }
+
+    try {
+      await this.client.send(new TransactWriteCommand({ TransactItems: items }));
+    } catch (issue) {
+      if (isTransactionConflict(issue)) {
+        throw conflict("PENDING_MEMBERSHIP_CONFLICT", "A pending membership already exists or household state changed.");
+      }
+      throw issue;
+    }
+
+    return {
+      householdId: input.householdId,
+      email: input.email,
+      normalisedEmail: input.normalisedEmail,
+      role: input.role,
+      status: "PENDING",
+      createdAt: input.createdAt,
+      updatedAt: input.createdAt,
+    };
+  }
+
+  /**
+   * Activate all pending memberships matching the principal's verified email.
+   * Called on every ensureProfile() after email verification.
+   * This is stateless and idempotent: repeated calls find no pending records.
+   * Query cost is negligible (one per authenticated request until cleared).
+   */
+  async activatePendingMemberships(principal: Principal, now: string): Promise<void> {
+    if (!principal.emailVerified || !principal.email) {
+      return;
+    }
+
+    const activationEmail = normaliseEmail(principal.email);
+
+    // Get all households user is a member of
+    const householdsResult = await this.query({
+      KeyConditionExpression: "PK = :pk AND begins_with(SK, :sk)",
+      ExpressionAttributeValues: { ":pk": userPk(principal.sub), ":sk": "HOUSEHOLD#" },
+      ConsistentRead: true,
+      Limit: 100,
+    });
+
+    const householdIds: string[] = [];
+    for (const item of householdsResult.Items ?? []) {
+      const householdId = stringValue(item.householdId);
+      if (householdId) {
+        householdIds.push(householdId);
+      }
+    }
+
+    // For each household, check for pending membership matching verified email
+    for (const householdId of householdIds) {
+      const pendingKey = {
+        PK: householdPk(householdId),
+        SK: `PENDING#${activationEmail}`,
+      };
+
+      const pending = await this.get(pendingKey.PK, pendingKey.SK);
+      if (!pending || pending.status !== "PENDING") {
+        continue;
+      }
+
+      // Verify household is still active
+      const household = await this.getHousehold(householdId);
+      if (!household || household.status !== ACTIVE) {
+        continue;
+      }
+
+      // Check user not already a member
+      const existing = await this.getMembership(principal.sub, householdId);
+      if (existing?.status === ACTIVE) {
+        // Already activated, delete the pending record
+        await this.client.send(new UpdateCommand({
+          TableName: this.tableName,
+          Key: pendingKey,
+          UpdateExpression: "SET #status = :activated, updatedAt = :now",
+          ConditionExpression: "#status = :pending",
+          ExpressionAttributeNames: { "#status": "status" },
+          ExpressionAttributeValues: {
+            ":activated": "ACTIVATED",
+            ":pending": "PENDING",
+            ":now": now,
+          },
+        })).catch(() => {
+          // Ignore if already activated
+        });
+        continue;
+      }
+
+      // Activate the pending membership
+      const role = stringValue(pending.role) as "MEMBER" | "VIEWER" ?? "MEMBER";
+      const newMembershipItem = membershipItem(principal, householdId, role, now);
+      const emailKey = stringValue(pending.emailKey);
+
+      const actions: NonNullable<TransactWriteCommandInput["TransactItems"]> = [
+        profileActiveCondition(this.tableName, principal.sub),
+        householdActiveCondition(this.tableName, householdId),
+        {
+          Update: {
+            TableName: this.tableName,
+            Key: pendingKey,
+            UpdateExpression: "SET #status = :activated, activatedBy = :userId, updatedAt = :now",
+            ConditionExpression: "#status = :pending AND normalisedEmail = :email",
+            ExpressionAttributeNames: { "#status": "status" },
+            ExpressionAttributeValues: {
+              ":activated": "ACTIVATED",
+              ":pending": "PENDING",
+              ":email": activationEmail,
+              ":userId": principal.sub,
+              ":now": now,
+            },
+          },
+        },
+      ];
+
+      if (existing) {
+        // Reactivate removed membership
+        actions.push({
+          Update: {
+            TableName: this.tableName,
+            Key: { PK: userPk(principal.sub), SK: membershipSk(householdId) },
+            UpdateExpression: "SET #role = :role, #status = :active, joinedAt = :now, updatedAt = :now, GSI1PK = :gsi1pk, GSI1SK = :gsi1sk, displayName = :displayName, email = :email",
+            ConditionExpression: "#status = :removed",
+            ExpressionAttributeNames: { "#role": "role", "#status": "status" },
+            ExpressionAttributeValues: {
+              ":role": role,
+              ":active": ACTIVE,
+              ":removed": "REMOVED",
+              ":now": now,
+              ":gsi1pk": newMembershipItem.GSI1PK,
+              ":gsi1sk": newMembershipItem.GSI1SK,
+              ":displayName": principal.displayName ?? "",
+              ":email": activationEmail,
+            },
+          },
+        });
+      } else {
+        // Create new membership
+        actions.push(putIfAbsent(this.tableName, newMembershipItem));
+      }
+
+      // Delete email lock if it exists
+      if (emailKey) {
+        actions.push({
+          Delete: {
+            TableName: this.tableName,
+            Key: { PK: householdPk(householdId), SK: `INVITEEMAIL#${emailKey}` },
+            ConditionExpression: "attribute_exists(PK)",
+          },
+        });
+      }
+
+      try {
+        await this.client.send(new TransactWriteCommand({ TransactItems: actions }));
+      } catch (issue) {
+        if (isTransactionConflict(issue)) {
+          // Another request activated first, or state changed - silently continue
+          continue;
+        }
+        throw issue;
+      }
+    }
+  }
+
+  /**
+   * Revoke a pending membership and its email lock atomically.
+   */
+  async revokePendingMembership(
+    principal: Principal,
+    householdId: string,
+    normalisedEmail: string,
+    emailKey: string,
+    now: string,
+  ): Promise<void> {
+    const pendingKey = {
+      PK: householdPk(householdId),
+      SK: `PENDING#${normalisedEmail}`,
+    };
+
+    const pending = await this.get(pendingKey.PK, pendingKey.SK);
+    if (!pending || pending.status !== "PENDING") {
+      throw notFound();
+    }
+
+    const items: NonNullable<TransactWriteCommandInput["TransactItems"]> = [
+      ownerCondition(this.tableName, principal.sub, householdId),
+      profileActiveCondition(this.tableName, principal.sub),
+      householdActiveCondition(this.tableName, householdId),
+      {
+        Update: {
+          TableName: this.tableName,
+          Key: pendingKey,
+          UpdateExpression: "SET #status = :revoked, updatedAt = :now",
+          ConditionExpression: "#status = :pending",
+          ExpressionAttributeNames: { "#status": "status" },
+          ExpressionAttributeValues: {
+            ":revoked": "REVOKED",
+            ":pending": "PENDING",
+            ":now": now,
+          },
+        },
+      },
+    ];
+
+    if (emailKey) {
+      items.push({
+        Delete: {
+          TableName: this.tableName,
+          Key: { PK: householdPk(householdId), SK: `INVITEEMAIL#${emailKey}` },
+          ConditionExpression: "attribute_exists(PK)",
+        },
+      });
+    }
+
+    await this.transact(items, "PENDING_MEMBERSHIP_REVOKE_CONFLICT");
+  }
+
+  /**
+   * List pending memberships for a household.
+   */
+  async listPendingMemberships(
+    householdId: string,
+    limit: number,
+    cursor?: string,
+  ): Promise<Page<PendingMembership>> {
+    const result = await this.query({
+      KeyConditionExpression: "PK = :pk AND begins_with(SK, :prefix)",
+      ExpressionAttributeValues: {
+        ":pk": householdPk(householdId),
+        ":prefix": "PENDING#",
+      },
+      ConsistentRead: true,
+      Limit: limit,
+      ...(cursor ? { ExclusiveStartKey: decodeCursor(cursor, householdPk(householdId), "PENDING#") } : {}),
+    });
+
+    const pending = (result.Items ?? [])
+      .filter((item) => item.status === "PENDING")
+      .map((item) => ({
+        householdId: stringValue(item.householdId) ?? householdId,
+        email: stringValue(item.email) ?? "",
+        normalisedEmail: stringValue(item.normalisedEmail) ?? "",
+        role: (item.role === "VIEWER" ? "VIEWER" : "MEMBER") as "MEMBER" | "VIEWER",
+        status: "PENDING" as const,
+        createdAt: stringValue(item.createdAt) ?? "",
+        updatedAt: stringValue(item.updatedAt) ?? "",
+      }));
+
+    return {
+      items: pending,
+      ...(result.LastEvaluatedKey ? { nextCursor: encodeCursor(result.LastEvaluatedKey) } : {}),
+    };
   }
 
   async tripBelongsToHousehold(householdId: string, tripId: string): Promise<boolean> {

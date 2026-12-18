@@ -1,0 +1,112 @@
+{
+  "verdict": "CHANGES_REQUESTED",
+  "summary": "4 HIGH and 6 MEDIUM findings require resolution before implementation. Type definition gaps, ambiguous authorization checks, and incomplete specifications will cause compilation and logic errors.",
+  "findings": [
+    {
+      "id": 1,
+      "severity": "HIGH",
+      "title": "Missing DELETED Status in HouseholdStatus Union Type",
+      "location": "api/src/types.ts",
+      "description": "Design requires marking households as DELETED after cleanup (FR8), but types.ts defines HouseholdStatus = 'ACTIVE' | 'DELETION_PENDING' (excludes DELETED). Will cause compilation error.",
+      "impact": "Type mismatch will prevent compilation of cleanup Lambda code.",
+      "fix": "Update types.ts: export type HouseholdStatus = \"ACTIVE\" | \"DELETION_PENDING\" | \"DELETED\";"
+    },
+    {
+      "id": 2,
+      "severity": "HIGH",
+      "title": "Ambiguous Authorisation Recheck in Service Layer",
+      "location": "Design FR2, householdService.ts",
+      "description": "Design assumes authoriseHousehold() calls requireActiveProfile() but does not verify or show explicit call in example code. Ambiguous whether DELETION_PENDING users can request deletion.",
+      "impact": "Incomplete authorization enforcement could allow DELETION_PENDING users to request deletion, violating access control requirements.",
+      "fix": "Either confirm that authoriseHousehold() implicitly calls requireActiveProfile() OR add explicit call in example code. Document assumption clearly."
+    },
+    {
+      "id": 3,
+      "severity": "HIGH",
+      "title": "DeletionExpiryMarker Definition and Lifecycle Not Specified",
+      "location": "Design FR5, FR8",
+      "description": "Design introduces DeletionExpiryMarker for sparse GSI but does not define lifecycle (creation, removal timing, immutability), recovery behavior if cleanup crashes, or idempotency rules.",
+      "impact": "Implementer may omit marker removal, leaving orphaned index entries and causing unnecessary cleanup attempts on future runs.",
+      "fix": "Add explicit lifecycle definition: when marker is set (always PENDING_DELETION), when removed (after status=DELETED), and what happens if cleanup crashes between these operations."
+    },
+    {
+      "id": 4,
+      "severity": "HIGH",
+      "title": "Cleanup Lambda GSI Query Pagination Strategy Ambiguous",
+      "location": "Design FR8, cleanup.ts Phase 1",
+      "description": "Design specifies Limit=100 but contradicts itself: says 'exit if cursor exists' but code sample shows do-while pagination loop. Unclear whether Lambda processes one page (100 households) or all pages.",
+      "impact": "Implementer may not process all expired households in single invocation, or timeout during large cleanup batches.",
+      "fix": "Explicitly state: 'Process all pages returned by GSI query in single Lambda invocation within timeout limit. Pagination loop continues until no more pages.'"
+    },
+    {
+      "id": 5,
+      "severity": "MEDIUM",
+      "title": "Cleanup Lambda Error Handling Does Not Specify Retry Boundaries",
+      "location": "Design FR8, Error Handling section",
+      "description": "Design says 'log and exit' for failures but does not specify which errors are partial (recoverable) vs critical (stop cleanup). No guidance on DynamoDB batch unprocessed items or S3 deletion retries.",
+      "impact": "Implementer may create cleanup that fails silently or exits prematurely, leaving orphaned data or incomplete cleanup.",
+      "fix": "Add error handling table: for each error type (timeout, rate limit, batch failure, S3 deletion failure), specify action and recovery strategy."
+    },
+    {
+      "id": 6,
+      "severity": "MEDIUM",
+      "title": "DynamoDB Cleanup Query Assumes GSI1PK Pattern (Unverified)",
+      "location": "Design FR8, cleanup.ts Phase 2",
+      "description": "Design assumes all household-scoped entities (memberships, trips, activities, expenses, invitations, documents, packing lists) use GSI1PK pattern, but this is not verified against actual schema.",
+      "impact": "If any entity type uses different pattern or no GSI1PK, cleanup will not delete those records, leaving orphaned data.",
+      "fix": "Before implementation: verify all entity types that need deletion and confirm each uses either base table PK or GSI1PK pattern. Document completeness."
+    },
+    {
+      "id": 7,
+      "severity": "MEDIUM",
+      "title": "HTTP 202 Response Body Definition Not Confirmed",
+      "location": "Design FR1, Requirements #20",
+      "description": "Design specifies HTTP 202 with empty body, but does not confirm whether this is consistent with existing API patterns or if frontend needs metadata (householdId, timestamps).",
+      "impact": "Frontend implementation may be incomplete if deletion state metadata is needed (e.g., countdown timer). Could require rework.",
+      "fix": "Confirm whether 202 response should include deletion metadata or remain empty. If empty, document why frontend does not need householdId or deletionExpiresAt."
+    },
+    {
+      "id": 8,
+      "severity": "MEDIUM",
+      "title": "Cleanup Lambda Idempotency DeletionCleanupPhase State Machine Not Specified",
+      "location": "Design FR5, FR8",
+      "description": "Design introduces DeletionCleanupPhase state machine (STARTED → DYNAMODB_CLEANED → S3_CLEANED → COMPLETED) but does not specify re-entry rules or handling of inconsistent states.",
+      "impact": "Implementer may cause duplicate deletions or leave cleanup stuck in invalid state if Lambda crashes and retries.",
+      "fix": "Add state machine table: for each phase, specify transition triggers, re-entry rules, and what happens if Lambda crashes between phases."
+    },
+    {
+      "id": 9,
+      "severity": "MEDIUM",
+      "title": "Sparse GSI Infrastructure CloudFormation YAML Incomplete",
+      "location": "Design FR7, infrastructure/data.yaml",
+      "description": "Design provides partial GSI YAML but does not show where to add DeletionExpiryMarker and deletionExpiresAt to AttributeDefinitions, or confirm deployment dependencies.",
+      "impact": "Implementer may add GSI without adding attribute definitions, causing deployment failure.",
+      "fix": "Provide complete diff: show YAML block for GlobalSecondaryIndexes AND AttributeDefinitions, with exact location in existing template."
+    },
+    {
+      "id": 10,
+      "severity": "MEDIUM",
+      "title": "HTTP Error Response Code Ambiguity (404 vs 409)",
+      "location": "Design FR1, FR2, Requirements #8",
+      "description": "Design contradicts itself: Error Handling section says 409 Conflict for state conflicts, but Error Table says 404 Not Found. Acceptance criterion allows both.",
+      "impact": "Frontend error handling differs for 404 vs 409. Inconsistent response codes could cause retry logic failures.",
+      "fix": "Choose one: HTTP 404 (semantically correct, aligns with getHousehold) or HTTP 409 (conflict semantics). Document rationale and update all sections consistently."
+    }
+  ],
+  "verified_assumptions": [
+    "Service layer authorization pattern (authoriseHousehold) exists and is used for OWNER/MEMBER/VIEWER checks",
+    "Household status checks in getHousehold() already prevent access to non-ACTIVE households",
+    "HouseholdStatus type already includes DELETION_PENDING",
+    "Existing DynamoDB patterns (transact, Query, Update) are established in codebase",
+    "Validation helpers (parseName, parseId, badRequest) exist and follow established patterns",
+    "Infrastructure files (data.yaml, api.yaml) exist with DynamoDB table and Lambda/EventBridge structure",
+    "GSI1 and GSI2 indices already exist in DynamoDB table definition",
+    "Profile layer already anticipates DELETED status in return types"
+  ],
+  "unverified_assumptions": [
+    "authoriseHousehold() implicitly calls requireActiveProfile() (not verified)",
+    "All household-scoped entities use GSI1PK = HOUSEHOLD#<householdId> pattern (not verified)",
+    "S3 object keys consistently follow documents/{householdId}/ prefix pattern (not verified)",
+    "transact() helper properly catches ConditionalCheckFailedException and maps to HTTP 409 (not verified)"
+  ]
+}

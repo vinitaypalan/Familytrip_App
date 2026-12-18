@@ -1,0 +1,146 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: FamilyTrip environment root stack. Uses staged nested templates and a separately built API package.
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - prod
+    Description: Select dev (localhost allowed, MFA off) or prod (CloudFront origin only, required TOTP MFA).
+  ArtifactBucketName:
+    Type: String
+    AllowedPattern: "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+    Description: Existing regional S3 bucket for packaged templates and the separately built API Lambda artifact.
+  ApiCodeS3Key:
+    Type: String
+    MinLength: 1
+    Description: Existing ZIP object key for the backend API Lambda package.
+  SesFromAddress:
+    Type: String
+    MinLength: 3
+    Description: Verified SES sender address supplied after identity verification.
+  SesSenderIdentityArn:
+    Type: String
+    MinLength: 1
+    Description: Existing verified SES sender identity ARN; no SES identity is created by this stack.
+  DataDeletionProtectionEnabled:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Keep DynamoDB deletion protection enabled except during an explicitly approved teardown.
+  LogRetentionInDays:
+    Type: Number
+    Default: 90
+    AllowedValues:
+      - 30
+      - 60
+      - 90
+      - 120
+      - 180
+      - 365
+    Description: CloudWatch log retention; 90 days follows the proposed security model.
+  ApiThrottleRateLimit:
+    Type: Number
+    Default: 50
+    MinValue: 1
+    MaxValue: 10000
+    Description: Default HTTP API steady-state request rate per second.
+  ApiThrottleBurstLimit:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    MaxValue: 5000
+    Description: Default HTTP API burst capacity.
+Resources:
+  IdentityStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: !Sub "https://s3.${AWS::Region}.${AWS::URLSuffix}/${ArtifactBucketName}/familytrip/${EnvironmentName}/templates/identity.yaml"
+      Parameters:
+        EnvironmentName: !Ref EnvironmentName
+        FrontendDomainName: !GetAtt StorageStack.Outputs.CloudFrontDomainName
+      Tags:
+        - Key: Project
+          Value: FamilyTrip
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  DataStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: !Sub "https://s3.${AWS::Region}.${AWS::URLSuffix}/${ArtifactBucketName}/familytrip/${EnvironmentName}/templates/data.yaml"
+      Parameters:
+        EnvironmentName: !Ref EnvironmentName
+        DataDeletionProtectionEnabled: !Ref DataDeletionProtectionEnabled
+      Tags:
+        - Key: Project
+          Value: FamilyTrip
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  StorageStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: !Sub "https://s3.${AWS::Region}.${AWS::URLSuffix}/${ArtifactBucketName}/familytrip/${EnvironmentName}/templates/storage.yaml"
+      Parameters:
+        EnvironmentName: !Ref EnvironmentName
+      Tags:
+        - Key: Project
+          Value: FamilyTrip
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  ApiStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: !Sub "https://s3.${AWS::Region}.${AWS::URLSuffix}/${ArtifactBucketName}/familytrip/${EnvironmentName}/templates/api.yaml"
+      Parameters:
+        EnvironmentName: !Ref EnvironmentName
+        UserPoolId: !GetAtt IdentityStack.Outputs.UserPoolId
+        UserPoolClientId: !GetAtt IdentityStack.Outputs.UserPoolClientId
+        DataTableName: !GetAtt DataStack.Outputs.DataTableName
+        DataTableArn: !GetAtt DataStack.Outputs.DataTableArn
+        DocumentsBucketName: !GetAtt StorageStack.Outputs.DocumentsBucketName
+        DocumentsBucketArn: !GetAtt StorageStack.Outputs.DocumentsBucketArn
+        FrontendOrigin: !Sub
+          - "https://${DistributionDomain}"
+          - DistributionDomain: !GetAtt StorageStack.Outputs.CloudFrontDomainName
+        SesFromAddress: !Ref SesFromAddress
+        SesSenderIdentityArn: !Ref SesSenderIdentityArn
+        ApiCodeS3BucketName: !Ref ArtifactBucketName
+        ApiCodeS3Key: !Ref ApiCodeS3Key
+        LogRetentionInDays: !Ref LogRetentionInDays
+        ApiThrottleRateLimit: !Ref ApiThrottleRateLimit
+        ApiThrottleBurstLimit: !Ref ApiThrottleBurstLimit
+      Tags:
+        - Key: Project
+          Value: FamilyTrip
+        - Key: Environment
+          Value: !Ref EnvironmentName
+Outputs:
+  EnvironmentName:
+    Description: Environment label applied to this stack.
+    Value: !Ref EnvironmentName
+  FrontendUrl:
+    Description: Public CloudFront URL for the static frontend; no household data is hosted here.
+    Value: !GetAtt StorageStack.Outputs.FrontendUrl
+  FrontendBucketName:
+    Description: Private S3 bucket used as the CloudFront origin.
+    Value: !GetAtt StorageStack.Outputs.FrontendBucketName
+  DocumentsBucketName:
+    Description: Private, versioned S3 bucket for document and export prefixes.
+    Value: !GetAtt StorageStack.Outputs.DocumentsBucketName
+  ApiEndpoint:
+    Description: HTTPS HTTP API endpoint. All /v1 routes require the Cognito JWT authorizer.
+    Value: !GetAtt ApiStack.Outputs.ApiEndpoint
+  UserPoolId:
+    Value: !GetAtt IdentityStack.Outputs.UserPoolId
+  UserPoolClientId:
+    Value: !GetAtt IdentityStack.Outputs.UserPoolClientId
+  UserPoolDomain:
+    Value: !GetAtt IdentityStack.Outputs.UserPoolDomain
+  DataTableName:
+    Value: !GetAtt DataStack.Outputs.DataTableName

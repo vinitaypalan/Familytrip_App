@@ -1,0 +1,106 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: FamilyTrip Cognito user pool and public application client.
+Parameters:
+  EnvironmentName:
+    Type: String
+    AllowedPattern: "^[a-z][a-z0-9-]{0,9}$"
+  FrontendDomainName:
+    Type: String
+    Description: CloudFront domain used for OAuth callback and logout URLs.
+Conditions:
+  IsDevelopment: !Equals
+    - !Ref EnvironmentName
+    - dev
+Resources:
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      UserPoolName: !Sub familytrip-${EnvironmentName}-users
+      DeletionProtection: ACTIVE
+      MfaConfiguration: !If [IsDevelopment, "OFF", "ON"]
+      EnabledMfas: !If
+        - IsDevelopment
+        - !Ref AWS::NoValue
+        - - SOFTWARE_TOKEN_MFA
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      UserAttributeUpdateSettings:
+        AttributesRequireVerificationBeforeUpdate:
+          - email
+      UserPoolTags:
+        Project: FamilyTrip
+        Environment: !Ref EnvironmentName
+
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Sub familytrip-${AWS::AccountId}-${EnvironmentName}
+      UserPoolId: !Ref UserPool
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub familytrip-${EnvironmentName}-web
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      EnableTokenRevocation: true
+      PreventUserExistenceErrors: ENABLED
+      ExplicitAuthFlows:
+        - ALLOW_REFRESH_TOKEN_AUTH
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows:
+        - code
+      AllowedOAuthScopes:
+        - openid
+        - email
+        - profile
+      SupportedIdentityProviders:
+        - COGNITO
+      CallbackURLs: !If
+        - IsDevelopment
+        - - !Sub "https://${FrontendDomainName}/auth/callback"
+          - http://localhost:5173/auth/callback
+        - - !Sub "https://${FrontendDomainName}/auth/callback"
+      LogoutURLs: !If
+        - IsDevelopment
+        - - !Sub "https://${FrontendDomainName}/"
+          - http://localhost:5173/
+        - - !Sub "https://${FrontendDomainName}/"
+      ReadAttributes:
+        - email
+        - email_verified
+        - name
+      WriteAttributes:
+        - email
+        - name
+      AccessTokenValidity: 1
+      IdTokenValidity: 1
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        AccessToken: hours
+        IdToken: hours
+        RefreshToken: days
+Outputs:
+  UserPoolId:
+    Description: Cognito user pool ID.
+    Value: !Ref UserPool
+  UserPoolArn:
+    Description: Cognito user pool ARN.
+    Value: !GetAtt UserPool.Arn
+  UserPoolClientId:
+    Description: Public web app client ID; it has no client secret.
+    Value: !Ref UserPoolClient
+  UserPoolDomain:
+    Description: Cognito managed-login domain for OAuth Authorization Code with PKCE.
+    Value: !Sub https://${UserPoolDomain}.auth.${AWS::Region}.amazoncognito.com
+  JwtIssuer:
+    Description: Cognito JWT issuer used by API Gateway.
+    Value: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}

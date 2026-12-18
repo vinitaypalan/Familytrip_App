@@ -306,6 +306,21 @@ export class MemoryRepository implements HouseholdRepository {
     household.updatedAt = now;
   }
 
+  async deleteHouseholdImmediately(
+    principal: Principal,
+    householdId: string,
+    now: string,
+  ): Promise<void> {
+    requireOwner(this, principal.sub, householdId);
+    const household = this.households.get(householdId);
+    if (!household || household.status !== "ACTIVE") {
+      throw notFound();
+    }
+    household.status = "DELETED";
+    household.deletedAt = now;
+    household.updatedAt = now;
+  }
+
   async transferOwnership(
     principal: Principal,
     householdId: string,

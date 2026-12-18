@@ -1,6 +1,7 @@
 import type {
   CreateInvitationInput,
   CreateDocumentInput,
+  CreatePendingMembershipInput,
   DocumentMetadata,
   DocumentRecord,
   Household,
@@ -11,6 +12,7 @@ import type {
   Membership,
   OwnershipTransfer,
   Page,
+  PendingMembership,
   Principal,
   UserProfile,
 } from "./types.js";
@@ -66,7 +68,56 @@ export interface HouseholdRepository {
     householdId: string,
     now: string,
   ): Promise<void>;
+  /**
+   * Immediately delete a household by setting its status to DELETED.
+   * Removes it from active application use; data deletion deferred to Phase 2.
+   * 
+   * @param principal Current user (authorization already verified by caller)
+   * @param householdId The household to delete
+   * @param now ISO 8601 current timestamp
+   * @throws HttpError 409 if household is not ACTIVE (already deleted or state changed)
+   */
+  deleteHouseholdImmediately(
+    principal: Principal,
+    householdId: string,
+    now: string,
+  ): Promise<void>;
   findInvitationByDigest(tokenDigest: string): Promise<InvitationRecord | undefined>;
+  /**
+   * Create a pending membership for email-based invitation without SES.
+   * This stores the invitation in a pending state that activates when the user
+   * registers with Cognito and verifies the same email address.
+   * 
+   * Reuses the existing email lock pattern to prevent duplicate pending memberships.
+   * Query cost is negligible (one per invite operation).
+   */
+  createPendingMembership(principal: Principal, input: CreatePendingMembershipInput): Promise<PendingMembership>;
+  /**
+   * Activate all pending memberships matching the principal's verified email.
+   * Called on every ensureProfile() after email verification.
+   * This is stateless and idempotent: repeated calls find no pending records.
+   * Query cost is negligible (one list of households per authenticated request, typically cleared within hours).
+   * 
+   * @param principal Caller with verified email
+   * @param now ISO 8601 timestamp
+   */
+  activatePendingMemberships(principal: Principal, now: string): Promise<void>;
+  /**
+   * Revoke a pending membership and its email lock atomically.
+   * @throws HttpError 404 if pending membership not found
+   */
+  revokePendingMembership(
+    principal: Principal,
+    householdId: string,
+    normalisedEmail: string,
+    emailKey: string,
+    now: string,
+  ): Promise<void>;
+  /**
+   * List pending memberships for a household.
+   * Owner only. Used for showing pending invitations to household owners.
+   */
+  listPendingMemberships(householdId: string, limit: number, cursor?: string): Promise<Page<PendingMembership>>;
   getDocument(documentId: string): Promise<DocumentRecord | undefined>;
   tripBelongsToHousehold(householdId: string, tripId: string): Promise<boolean>;
   createDocument(principal: Principal, input: CreateDocumentInput): Promise<DocumentRecord>;
