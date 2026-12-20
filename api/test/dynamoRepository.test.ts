@@ -2,12 +2,15 @@ import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import {
   DynamoDBDocumentClient,
   GetCommand,
+  PutCommand,
   QueryCommand,
   TransactWriteCommand,
 } from "@aws-sdk/lib-dynamodb";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DynamoHouseholdRepository } from "../src/dynamoRepository.js";
 import type { Principal } from "../src/types.js";
+
+type Item = Record<string, unknown> & { PK: string; SK: string };
 
 describe("DynamoHouseholdRepository transaction construction", () => {
   afterEach(() => {
@@ -287,3 +290,172 @@ function documentItem(documentId: string, status: string) {
     GSI1SK: `DOCUMENT#${documentId}`,
   };
 }
+
+describe("completely new user activation", () => {
+  it("discovers and activates pending membership with zero existing household memberships", async () => {
+    const client = DynamoDBDocumentClient.from(new DynamoDBClient({ region: "eu-west-2" }));
+
+    // Track stored items to simulate DynamoDB
+    const items = new Map<string, Item>();
+
+    vi.spyOn(client, "send").mockImplementation(async (command) => {
+      if (command instanceof GetCommand) {
+        const key = command.input.Key as { PK: string; SK: string };
+        const item = items.get(`${key.PK}|${key.SK}`);
+        return { Item: item, $metadata: {} };
+      }
+
+      if (command instanceof PutCommand) {
+        const item = command.input.Item as Item;
+        items.set(`${item.PK}|${item.SK}`, item);
+        return { $metadata: {} };
+      }
+
+      if (command instanceof QueryCommand) {
+        const pk = command.input.ExpressionAttributeValues?.[":pk"];
+
+        if (pk && typeof pk === "string" && pk.startsWith("GLOBALEMAIL#")) {
+          // Query for pending memberships by email
+          const matches: Item[] = [];
+          for (const [key, item] of items) {
+            if (key.startsWith(`${pk}|HOUSEHOLD#`)) {
+              matches.push(item);
+            }
+          }
+          return { Items: matches, $metadata: {} };
+        }
+
+        // Other queries
+        return { Items: [], $metadata: {} };
+      }
+
+      if (command instanceof TransactWriteCommand) {
+        // Store items from transaction
+        const actions = command.input.TransactItems ?? [];
+        for (const action of actions) {
+          if ("Put" in action && action.Put?.Item) {
+            const item = action.Put.Item as Item;
+            items.set(`${item.PK}|${item.SK}`, item);
+          } else if ("Update" in action && action.Update?.Key) {
+            const key = action.Update.Key as { PK: string; SK: string };
+            const itemKey = `${key.PK}|${key.SK}`;
+            const existing = items.get(itemKey);
+            if (existing) {
+              // For Set operations, we need to parse the expression
+              const expr = action.Update.UpdateExpression ?? "";
+              const values = action.Update.ExpressionAttributeValues ?? {};
+              const names = action.Update.ExpressionAttributeNames ?? {};
+
+              const updated = { ...existing };
+
+              // Parse "SET a = :val1, b = :val2"
+              if (expr.includes("SET")) {
+                const setClause = expr.substring(expr.indexOf("SET") + 3).split(",");
+                for (const clause of setClause) {
+                  const parts = clause.trim().split("=");
+                  if (parts.length === 2) {
+                    const attrName = parts[0].trim();
+                    const valueName = parts[1].trim();
+
+                    // Resolve attribute name through names map if needed
+                    const realAttrName = attrName.startsWith("#")
+                      ? names[attrName] ?? attrName
+                      : attrName;
+
+                    // Get the value
+                    if (valueName in values) {
+                      updated[realAttrName as string] = values[valueName as keyof typeof values];
+                    }
+                  }
+                }
+              }
+              items.set(itemKey, updated);
+            }
+          } else if ("Delete" in action && action.Delete?.Key) {
+            const key = action.Delete.Key as { PK: string; SK: string };
+            items.delete(`${key.PK}|${key.SK}`);
+          }
+        }
+        return { $metadata: {} };
+      }
+
+      throw new Error(`Unexpected DynamoDB command: ${command.constructor.name}`);
+    });
+
+    const repository = new DynamoHouseholdRepository(client, "test-table");
+
+    // Owner creates household
+    const ownerProfile = await repository.ensureProfile({ sub: "owner-1", emailVerified: true });
+    expect(ownerProfile.status).toBe("ACTIVE");
+
+    // Owner creates household and gets visible in memberships
+    // (Simulate: set up household and owner membership in the mock)
+    items.set("HOUSEHOLD#house-a|META", {
+      PK: "HOUSEHOLD#house-a",
+      SK: "META",
+      householdId: "house-a",
+      name: "Test Household",
+      status: "ACTIVE",
+      createdAt: "2026-03-01T00:00:00Z",
+      updatedAt: "2026-03-01T00:00:00Z",
+      entityType: "HOUSEHOLD",
+    });
+
+    items.set("USER#owner-1|PROFILE", {
+      PK: "USER#owner-1",
+      SK: "PROFILE",
+      status: "ACTIVE",
+      createdAt: "2026-03-01T00:00:00Z",
+      updatedAt: "2026-03-01T00:00:00Z",
+      entityType: "USER_PROFILE",
+    });
+
+    items.set("USER#owner-1|HOUSEHOLD#house-a", {
+      PK: "USER#owner-1",
+      SK: "HOUSEHOLD#house-a",
+      householdId: "house-a",
+      userId: "owner-1",
+      role: "OWNER",
+      status: "ACTIVE",
+      joinedAt: "2026-03-01T00:00:00Z",
+      updatedAt: "2026-03-01T00:00:00Z",
+      entityType: "MEMBERSHIP",
+      GSI1PK: "HOUSEHOLD#house-a",
+      GSI1SK: "MEMBER#owner-1",
+    });
+
+    // Owner creates pending membership for new@example.com as MEMBER
+    await repository.createPendingMembership({ sub: "owner-1", emailVerified: true }, {
+      householdId: "house-a",
+      email: "new@example.com",
+      normalisedEmail: "new@example.com",
+      role: "MEMBER",
+      emailKey: "email-key-hash",
+      createdAt: "2026-03-01T12:00:00Z",
+    });
+
+    // Completely new user: zero existing household memberships
+    const newUser: Principal = {
+      sub: "new-user",
+      email: "new@example.com",
+      emailVerified: true,
+    };
+
+    // Ensure profile exists
+    await repository.ensureProfile(newUser);
+
+    // Call activatePendingMemberships - should discover and activate
+    await repository.activatePendingMemberships(newUser, "2026-03-01T12:05:00Z");
+
+    // Verify: membership was created
+    const membership = items.get("USER#new-user|HOUSEHOLD#house-a");
+    expect(membership).toBeDefined();
+    expect(membership?.role).toBe("MEMBER");
+    expect(membership?.status).toBe("ACTIVE");
+    expect(membership?.householdId).toBe("house-a");
+
+    // Verify: pending membership was marked activated
+    const pending = items.get("HOUSEHOLD#house-a|PENDING#new@example.com");
+    expect(pending?.status).toBe("ACTIVATED");
+  });
+});

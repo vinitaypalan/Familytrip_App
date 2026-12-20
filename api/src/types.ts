@@ -65,7 +65,7 @@ export interface PendingMembership {
   email: string;
   normalisedEmail: string;
   role: InvitationRole;
-  status: "PENDING";
+  status: "PENDING" | "ACTIVATED" | "REVOKED";
   createdAt: string;
   updatedAt: string;
 }

@@ -3,6 +3,7 @@ import type { HouseholdRepository } from "../src/repository.js";
 import type {
   CreateDocumentInput,
   CreateInvitationInput,
+  CreatePendingMembershipInput,
   DocumentMetadata,
   DocumentRecord,
   Household,
@@ -13,6 +14,7 @@ import type {
   Membership,
   OwnershipTransfer,
   Page,
+  PendingMembership,
   Principal,
   UserProfile,
 } from "../src/types.js";
@@ -28,6 +30,8 @@ export class MemoryRepository implements HouseholdRepository {
   readonly ownerCounts = new Map<string, number>();
   readonly documents = new Map<string, DocumentRecord>();
   readonly trips = new Map<string, { householdId: string; status: "ACTIVE" | "DELETED" }>();
+  readonly pendingMemberships = new Map<string, PendingMembership>();
+  readonly emailReverseLookup = new Map<string, Set<string>>(); // Maps normalisedEmail -> Set<householdIds>
 
   seedHousehold(
     householdId: string,
@@ -347,6 +351,140 @@ export class MemoryRepository implements HouseholdRepository {
   async findInvitationByDigest(tokenDigest: string): Promise<InvitationRecord | undefined> {
     const invitation = this.invitations.get(tokenDigest);
     return invitation ? { ...invitation } : undefined;
+  }
+
+  async createPendingMembership(principal: Principal, input: CreatePendingMembershipInput): Promise<PendingMembership> {
+    requireOwner(this, principal.sub, input.householdId);
+    const household = this.households.get(input.householdId);
+    if (!household || household.status !== "ACTIVE") {
+      throw notFound();
+    }
+    // Check for duplicate active membership
+    for (const membership of this.memberships.values()) {
+      if (membership.householdId === input.householdId && 
+          membership.email?.toLowerCase() === input.normalisedEmail && 
+          membership.status === "ACTIVE") {
+        throw conflict("ALREADY_A_MEMBER", "This person is already a household member.");
+      }
+    }
+    const pending: PendingMembership = {
+      householdId: input.householdId,
+      email: input.email,
+      normalisedEmail: input.normalisedEmail,
+      role: input.role,
+      status: "PENDING",
+      createdAt: input.createdAt,
+      updatedAt: input.createdAt,
+    };
+    const key = `${input.householdId}:${input.normalisedEmail}`;
+    this.pendingMemberships.set(key, pending);
+    
+    // Create reverse lookup for email-based discovery
+    const householdIds = this.emailReverseLookup.get(input.normalisedEmail) ?? new Set();
+    householdIds.add(input.householdId);
+    this.emailReverseLookup.set(input.normalisedEmail, householdIds);
+    
+    return { ...pending };
+  }
+
+  async activatePendingMemberships(principal: Principal, now: string): Promise<void> {
+    // For each pending membership matching the principal's email, activate it
+    const householdIds = new Set<string>();
+    
+    // Strategy 1: Query reverse lookup for all households with pending memberships for this email
+    const reverseLookupHouseholds = this.emailReverseLookup.get(principal.email?.toLowerCase() ?? "") ?? new Set();
+    for (const householdId of reverseLookupHouseholds) {
+      householdIds.add(householdId);
+    }
+    
+    // Strategy 2: Also get households user is already a member of
+    for (const membership of this.memberships.values()) {
+      if (membership.userId === principal.sub && membership.status === "ACTIVE") {
+        householdIds.add(membership.householdId);
+      }
+    }
+    
+    for (const householdId of householdIds) {
+      const key = `${householdId}:${principal.email?.toLowerCase()}`;
+      const pending = this.pendingMemberships.get(key);
+      
+      if (!pending || pending.status !== "PENDING") {
+        continue;
+      }
+      
+      const household = this.households.get(pending.householdId);
+      if (!household || household.status !== "ACTIVE") {
+        // Skip deleted households silently
+        continue;
+      }
+      
+      // Check if already active
+      const membershipKey = `${principal.sub}:${pending.householdId}`;
+      const existing = this.memberships.get(membershipKey);
+      if (existing?.status === "ACTIVE") {
+        // Already active, clean up pending
+        this.pendingMemberships.delete(key);
+        // Update reverse lookup to reflect activation
+        const householdSet = this.emailReverseLookup.get(principal.email?.toLowerCase() ?? "");
+        if (householdSet) {
+          householdSet.delete(householdId);
+        }
+        continue;
+      }
+      
+      // Create active membership
+      const membership: StoredMembership = {
+        householdId: pending.householdId,
+        userId: principal.sub,
+        role: pending.role,
+        status: "ACTIVE",
+        joinedAt: now,
+        ...(principal.displayName ? { displayName: principal.displayName } : {}),
+        ...(principal.email ? { email: principal.email.toLowerCase() } : {}),
+      };
+      this.memberships.set(membershipKey, membership);
+      
+      // Clean up pending and reverse lookup
+      this.pendingMemberships.delete(key);
+      
+      const householdSet = this.emailReverseLookup.get(principal.email?.toLowerCase() ?? "");
+      if (householdSet) {
+        householdSet.delete(householdId);
+      }
+    }
+  }
+
+  async listPendingMemberships(householdId: string): Promise<Page<PendingMembership>> {
+    const items: PendingMembership[] = [];
+    for (const pending of this.pendingMemberships.values()) {
+      if (pending.householdId === householdId && pending.status === "PENDING") {
+        items.push({ ...pending });
+      }
+    }
+    return { items };
+  }
+
+  async revokePendingMembership(
+    principal: Principal,
+    householdId: string,
+    email: string,
+  ): Promise<void> {
+    requireOwner(this, principal.sub, householdId);
+    const key = `${householdId}:${email}`;
+    const pending = this.pendingMemberships.get(key);
+    if (!pending) {
+      throw notFound();
+    }
+    this.pendingMemberships.delete(key);
+    
+    // Clean up reverse lookup
+    const householdSet = this.emailReverseLookup.get(email.toLowerCase());
+    if (householdSet) {
+      householdSet.delete(householdId);
+      if (householdSet.size === 0) {
+        this.emailReverseLookup.delete(email.toLowerCase());
+      }
+    }
   }
 
   async getDocument(documentId: string): Promise<DocumentRecord | undefined> {

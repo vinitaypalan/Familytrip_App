@@ -760,6 +760,19 @@ export class DynamoHouseholdRepository implements HouseholdRepository {
       status: "PENDING",
       createdAt: input.createdAt,
       updatedAt: input.createdAt,
+      emailKey: input.emailKey,
+    };
+
+    // Create reverse lookup item for email-based discovery: GLOBALEMAIL#{email} -> HOUSEHOLD#{id}
+    const reverseLookupItem: Item = {
+      PK: `GLOBALEMAIL#${input.normalisedEmail}`,
+      SK: `HOUSEHOLD#${input.householdId}`,
+      entityType: "PENDING_MEMBERSHIP_REVERSE",
+      householdId: input.householdId,
+      normalisedEmail: input.normalisedEmail,
+      status: "PENDING",
+      createdAt: input.createdAt,
+      updatedAt: input.createdAt,
     };
 
     // Conditionally update or create the email lock
@@ -768,6 +781,7 @@ export class DynamoHouseholdRepository implements HouseholdRepository {
       householdActiveCondition(this.tableName, input.householdId),
       profileActiveCondition(this.tableName, principal.sub),
       putIfAbsent(this.tableName, pendingItem),
+      putIfAbsent(this.tableName, reverseLookupItem),
     ];
 
     if (existingLock) {
@@ -816,7 +830,14 @@ export class DynamoHouseholdRepository implements HouseholdRepository {
    * Activate all pending memberships matching the principal's verified email.
    * Called on every ensureProfile() after email verification.
    * This is stateless and idempotent: repeated calls find no pending records.
-   * Query cost is negligible (one per authenticated request until cleared).
+   *
+   * Discovery strategy:
+   * 1. Query reverse lookup items: PK=GLOBALEMAIL#{email}, SK=HOUSEHOLD#*
+   *    This finds all households with pending memberships for the email.
+   * 2. Query user's existing households (from active memberships)
+   *    for existing users (fast path, avoids full activation if already there)
+   * 3. For each discovered household, activate matching pending membership atomically
+   * 4. Clean up reverse lookup and email lock items on successful activation
    */
   async activatePendingMemberships(principal: Principal, now: string): Promise<void> {
     if (!principal.emailVerified || !principal.email) {
@@ -824,8 +845,28 @@ export class DynamoHouseholdRepository implements HouseholdRepository {
     }
 
     const activationEmail = normaliseEmail(principal.email);
+    const householdIds = new Set<string>();
 
-    // Get all households user is a member of
+    // Strategy 1: Query reverse lookup to find all households with pending memberships for this email
+    // This works for completely new users (zero existing memberships)
+    const reverseLookupResult = await this.query({
+      KeyConditionExpression: "PK = :pk AND begins_with(SK, :sk)",
+      ExpressionAttributeValues: {
+        ":pk": `GLOBALEMAIL#${activationEmail}`,
+        ":sk": "HOUSEHOLD#",
+      },
+      ConsistentRead: true,
+      Limit: 100,
+    });
+
+    for (const item of reverseLookupResult.Items ?? []) {
+      const householdId = stringValue(item.householdId);
+      if (householdId) {
+        householdIds.add(householdId);
+      }
+    }
+
+    // Strategy 2: Also get households user is already a member of (for performance on existing users)
     const householdsResult = await this.query({
       KeyConditionExpression: "PK = :pk AND begins_with(SK, :sk)",
       ExpressionAttributeValues: { ":pk": userPk(principal.sub), ":sk": "HOUSEHOLD#" },
@@ -833,15 +874,14 @@ export class DynamoHouseholdRepository implements HouseholdRepository {
       Limit: 100,
     });
 
-    const householdIds: string[] = [];
     for (const item of householdsResult.Items ?? []) {
       const householdId = stringValue(item.householdId);
       if (householdId) {
-        householdIds.push(householdId);
+        householdIds.add(householdId);
       }
     }
 
-    // For each household, check for pending membership matching verified email
+    // Activate pending memberships for each discovered household
     for (const householdId of householdIds) {
       const pendingKey = {
         PK: householdPk(householdId),
@@ -862,7 +902,11 @@ export class DynamoHouseholdRepository implements HouseholdRepository {
       // Check user not already a member
       const existing = await this.getMembership(principal.sub, householdId);
       if (existing?.status === ACTIVE) {
-        // Already activated, delete the pending record
+        // Already activated, clean up pending and reverse lookup
+        const reverseLookupKey = {
+          PK: `GLOBALEMAIL#${activationEmail}`,
+          SK: `HOUSEHOLD#${householdId}`,
+        };
         await this.client.send(new UpdateCommand({
           TableName: this.tableName,
           Key: pendingKey,
@@ -877,6 +921,19 @@ export class DynamoHouseholdRepository implements HouseholdRepository {
         })).catch(() => {
           // Ignore if already activated
         });
+        await this.client.send(new UpdateCommand({
+          TableName: this.tableName,
+          Key: reverseLookupKey,
+          UpdateExpression: "SET #status = :activated, updatedAt = :now",
+          ConditionExpression: "attribute_exists(PK)",
+          ExpressionAttributeNames: { "#status": "status" },
+          ExpressionAttributeValues: {
+            ":activated": "ACTIVATED",
+            ":now": now,
+          },
+        })).catch(() => {
+          // Ignore if already cleaned up
+        });
         continue;
       }
 
@@ -884,6 +941,10 @@ export class DynamoHouseholdRepository implements HouseholdRepository {
       const role = stringValue(pending.role) as "MEMBER" | "VIEWER" ?? "MEMBER";
       const newMembershipItem = membershipItem(principal, householdId, role, now);
       const emailKey = stringValue(pending.emailKey);
+      const reverseLookupKey = {
+        PK: `GLOBALEMAIL#${activationEmail}`,
+        SK: `HOUSEHOLD#${householdId}`,
+      };
 
       const actions: NonNullable<TransactWriteCommandInput["TransactItems"]> = [
         profileActiveCondition(this.tableName, principal.sub),
@@ -900,6 +961,19 @@ export class DynamoHouseholdRepository implements HouseholdRepository {
               ":pending": "PENDING",
               ":email": activationEmail,
               ":userId": principal.sub,
+              ":now": now,
+            },
+          },
+        },
+        {
+          Update: {
+            TableName: this.tableName,
+            Key: reverseLookupKey,
+            UpdateExpression: "SET #status = :activated, updatedAt = :now",
+            ConditionExpression: "attribute_exists(PK)",
+            ExpressionAttributeNames: { "#status": "status" },
+            ExpressionAttributeValues: {
+              ":activated": "ACTIVATED",
               ":now": now,
             },
           },
@@ -956,7 +1030,7 @@ export class DynamoHouseholdRepository implements HouseholdRepository {
   }
 
   /**
-   * Revoke a pending membership and its email lock atomically.
+   * Revoke a pending membership and its email lock and reverse lookup atomically.
    */
   async revokePendingMembership(
     principal: Principal,
@@ -975,6 +1049,11 @@ export class DynamoHouseholdRepository implements HouseholdRepository {
       throw notFound();
     }
 
+    const reverseLookupKey = {
+      PK: `GLOBALEMAIL#${normalisedEmail}`,
+      SK: `HOUSEHOLD#${householdId}`,
+    };
+
     const items: NonNullable<TransactWriteCommandInput["TransactItems"]> = [
       ownerCondition(this.tableName, principal.sub, householdId),
       profileActiveCondition(this.tableName, principal.sub),
@@ -989,6 +1068,19 @@ export class DynamoHouseholdRepository implements HouseholdRepository {
           ExpressionAttributeValues: {
             ":revoked": "REVOKED",
             ":pending": "PENDING",
+            ":now": now,
+          },
+        },
+      },
+      {
+        Update: {
+          TableName: this.tableName,
+          Key: reverseLookupKey,
+          UpdateExpression: "SET #status = :revoked, updatedAt = :now",
+          ConditionExpression: "attribute_exists(PK)",
+          ExpressionAttributeNames: { "#status": "status" },
+          ExpressionAttributeValues: {
+            ":revoked": "REVOKED",
             ":now": now,
           },
         },

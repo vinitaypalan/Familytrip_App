@@ -482,7 +482,7 @@ export function MembersPage() {
         <div className="member-side-stack">
           {isOwner && (
             <Panel title="Invite someone">
-              <p className="panel-copy">Theyâ€™ll be added as a Member or Viewer after accepting an invitation.</p>
+              <p className="panel-copy">They'll be added as a Member or Viewer after accepting an invitation.</p>
               <form className="form-stack" onSubmit={(event) => void invite(event)}>
                 <TextField
                   autoComplete="email"
@@ -499,11 +499,11 @@ export function MembersPage() {
                   onChange={(event) => setInviteRole(event.target.value as "MEMBER" | "VIEWER")}
                   value={inviteRole}
                 >
-                  <option value="MEMBER">Member Â· can help plan</option>
-                  <option value="VIEWER">Viewer Â· can read plans</option>
+                  <option value="MEMBER">Member · can help plan</option>
+                  <option value="VIEWER">Viewer · can read plans</option>
                 </SelectField>
                 <Button disabled={saving} icon="plus" type="submit">
-                  {saving ? "Addingâ€¦" : "Create invitation"}
+                  {saving ? "Adding…" : "Create invitation"}
                 </Button>
               </form>
               <p className="panel-copy">Invitations expire after seven days and can only be accepted once by the matching verified email address.</p>
@@ -544,7 +544,7 @@ export function MembersPage() {
                 >
                   <option value="">Choose a household member</option>
                   {(snapshot?.members ?? []).filter((member) => member.userId !== user?.id && member.role !== "OWNER").map((member) => (
-                    <option key={member.userId} value={member.userId}>{member.name} Â· {member.role.toLowerCase()}</option>
+                    <option key={member.userId} value={member.userId}>{member.name} · {member.role.toLowerCase()}</option>
                   ))}
                 </SelectField>
                 <SelectField
@@ -1204,7 +1204,7 @@ export function PackingPage({ tripId }: { tripId: string }) {
       <PageHeading eyebrow={trip.name.toUpperCase()} title="A little less to remember" description="Pack together, and leave the last-minute scramble behind." />
       <TripTabs current="Packing" tripId={trip.id} />
       <section className="packing-progress-card">
-        <div><span className="packing-progress-icon"><Icon name="suitcase" size={22} /></span><span><strong>{packed} of {items.length} packed</strong><small>Little by little, youâ€™re getting there.</small></span></div>
+        <div><span className="packing-progress-icon"><Icon name="suitcase" size={22} /></span><span><strong>{packed} of {items.length} packed</strong><small>Little by little, you're getting there.</small></span></div>
         <div className="progress-track"><span style={{ width: `${items.length ? (packed / items.length) * 100 : 0}%` }} /></div>
       </section>
       <div className="packing-layout">
@@ -1393,7 +1393,7 @@ export function SettingsPage() {
 
   return (
     <div className="page-stack">
-      <PageHeading eyebrow="YOUR ACCOUNT" title="A few things about you" description="Manage your profile and the households youâ€™re part of." />
+      <PageHeading eyebrow="YOUR ACCOUNT" title="A few things about you" description="Manage your profile and the households you're part of." />
       {error && <Notice tone="error">{error}</Notice>}
       <div className="settings-layout">
         <Panel title="Your profile" className="settings-profile">
@@ -1412,10 +1412,10 @@ export function SettingsPage() {
                 <RoleBadge role={household.role} />
               </div>
               <p className="panel-copy">Your role applies only to this household. It may be different in another household.</p>
-              <Button disabled={leaving} onClick={() => void leaveHousehold()} variant="secondary">{leaving ? "Leavingâ€¦" : "Leave this household"}</Button>
+              <Button disabled={leaving} onClick={() => void leaveHousehold()} variant="secondary">{leaving ? "Leaving…" : "Leave this household"}</Button>
             </>
           ) : (
-            <p className="panel-copy">Youâ€™re not currently a member of a household.</p>
+            <p className="panel-copy">You're not currently a member of a household.</p>
           )}
         </Panel>
         <Panel title="Your data">

@@ -1,5 +1,5 @@
-import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
-import { badRequest, conflict, forbidden, gone, notFound, serviceUnavailable } from "./errors.js";
+import { createHash, createHmac, randomUUID } from "node:crypto";
+import { badRequest, conflict, forbidden, gone, notFound } from "./errors.js";
 import type { HouseholdRepository, EmailKeyProvider } from "./repository.js";
 import type {
   Household,
@@ -35,7 +35,7 @@ export class HouseholdService {
   ) {}
 
   async getProfile(principal: Principal): Promise<UserProfile> {
-    const profile = await this.requireActiveProfile(principal);
+    await this.requireActiveProfile(principal);
     // Activate any pending memberships matching the verified email
     // This is stateless and idempotent - repeated calls find no pending records
     if (principal.emailVerified && principal.email) {
@@ -141,6 +141,26 @@ export class HouseholdService {
   async revokeInvitation(principal: Principal, householdId: string, invitationId: string): Promise<void> {
     await this.authoriseHousehold(principal, householdId, "OWNER");
     await this.repository.revokeInvitation(principal, householdId, invitationId, this.now().toISOString());
+  }
+
+  async revokePendingMembership(
+    principal: Principal,
+    householdId: string,
+    normalisedEmail: string,
+  ): Promise<void> {
+    await this.authoriseHousehold(principal, householdId, "OWNER");
+
+    const emailKey = createHmac("sha256", await this.emailKeyProvider.getSecret())
+      .update(normalisedEmail)
+      .digest("hex");
+
+    await this.repository.revokePendingMembership(
+      principal,
+      householdId,
+      normalisedEmail,
+      emailKey,
+      this.now().toISOString(),
+    );
   }
 
   async acceptInvitation(principal: Principal, rawToken: string) {

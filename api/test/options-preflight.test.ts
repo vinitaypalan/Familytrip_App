@@ -11,7 +11,7 @@ describe("OPTIONS preflight handling", () => {
     const service = new HouseholdService(
       repository,
       { getSecret: async () => "test-hmac-key" },
-      { sendInvitation: async () => {} },
+
       { publicBaseUrl: "https://test.example.test" },
     );
     const documents = new DocumentService(
@@ -78,7 +78,7 @@ describe("OPTIONS preflight handling", () => {
     const service = new HouseholdService(
       repository,
       { getSecret: async () => "test-hmac-key" },
-      { sendInvitation: async () => {} },
+
       { publicBaseUrl: "https://test.example.test" },
     );
     const documents = new DocumentService(

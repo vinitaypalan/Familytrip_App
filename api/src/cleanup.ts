@@ -6,7 +6,7 @@ import {
   type QueryCommandInput,
   type BatchWriteCommandInput,
 } from "@aws-sdk/lib-dynamodb";
-import { S3Client, DeleteObjectCommand, ListObjectsV2Command, DeleteObjectsCommand } from "@aws-sdk/client-s3";
+import { S3Client, ListObjectsV2Command, DeleteObjectsCommand } from "@aws-sdk/client-s3";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 
 const TABLE_NAME = process.env.DYNAMODB_TABLE_NAME || "";

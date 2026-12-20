@@ -1,8 +1,8 @@
 import type { APIGatewayProxyEventV2, APIGatewayProxyStructuredResultV2 } from "aws-lambda";
-import { HttpError, notFound, unauthorised } from "./errors.js";
+import { HttpError, notFound, unauthorised, badRequest } from "./errors.js";
 import type { DocumentService } from "./documentService.js";
 import type { HouseholdService } from "./householdService.js";
-import { assertBodyKeys, parseActorNextRole, parseCursor, parseConfirmation, parseId, parseInvitationToken, parseName, parseObjectBody, parsePageLimit, parseRole, principalFromClaims } from "./validation.js";
+import { assertBodyKeys, parseActorNextRole, parseCursor, parseConfirmation, parseId, parseInvitationToken, parseName, parseObjectBody, parsePageLimit, parseRole, principalFromClaims, normaliseEmail } from "./validation.js";
 
 export interface ApiDependencies {
   households: HouseholdService;
@@ -237,6 +237,15 @@ async function dispatch(
   if (method === "DELETE" && remainder.startsWith("invitations/")) {
     const invitationId = parseId(decodePathSegment(remainder.slice("invitations/".length)), "invitationId");
     await service.revokeInvitation(principal, householdId, invitationId);
+    return { statusCode: 204 };
+  }
+  if (method === "DELETE" && remainder.startsWith("pending-members/")) {
+    const rawEmail = decodePathSegment(remainder.slice("pending-members/".length));
+    if (!rawEmail) {
+      throw badRequest("Invalid email in URL path.", { email: "Email is required." });
+    }
+    const normalisedEmail = normaliseEmail(rawEmail);
+    await service.revokePendingMembership(principal, householdId, normalisedEmail);
     return { statusCode: 204 };
   }
   throw notFound();

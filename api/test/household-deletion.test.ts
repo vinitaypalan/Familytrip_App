@@ -1,12 +1,12 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { HouseholdService } from "../src/householdService.js";
-import { DynamoHouseholdRepository } from "../src/dynamoRepository.js";
-import { forbidden, notFound, badRequest, conflict } from "../src/errors.js";
-import type { Principal, Household } from "../src/types.js";
-import { parseConfirmation } from "../src/validation.js";
+import { conflict } from "../src/errors.js";
+import type { Principal } from "../src/types.js";
+import type { EmailKeyProvider } from "../src/repository.js";
 
 describe("Household Deletion MVP", () => {
   let service: HouseholdService;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let mockRepository: any;
   let principal: Principal;
 
@@ -40,7 +40,11 @@ describe("Household Deletion MVP", () => {
       deleteHouseholdImmediately: vi.fn().mockResolvedValue(undefined),
     };
 
-    service = new HouseholdService(mockRepository, {} as any, {
+    const mockEmailKeyProvider: EmailKeyProvider = {
+      getSecret: vi.fn().mockResolvedValue("test-secret"),
+    };
+
+    service = new HouseholdService(mockRepository, mockEmailKeyProvider, {
       publicBaseUrl: "http://localhost:3000",
     });
   });
