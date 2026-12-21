@@ -61,8 +61,8 @@ test("synthetic Owner signs in, creates a household, invites a Viewer and signs 
   await page.getByLabel("Their email address").fill("viewer@example.test");
   await page.getByLabel("Household role").selectOption("VIEWER");
   await page.getByRole("button", { name: "Create invitation" }).click();
-  await expect(page.getByText("viewer@example.test")).toBeVisible();
-  await expect(page.locator(".toast")).toContainText("Invitation email sent.");
+  await expect(page.getByText("viewer@example.test", { exact: true })).toBeVisible();
+  await expect(page.locator(".toast")).toContainText("Invitation created for viewer@example.test.");
 
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await hasNoHorizontalOverflow(page)).toBe(true);
