@@ -210,44 +210,22 @@ The latest validation results were:
 
 ## 4. Worth
 
-### 4.1 Technical Impact
+**4.1 Technical Impact**
 
-FamilyTrip demonstrates practical implementation of several cloud engineering capabilities:
+FamilyTrip demonstrates how AWS managed services can work together to build a secure, serverless application. I integrated CloudFront, S3, Cognito, API Gateway, Lambda, DynamoDB and CloudWatch.
 
-- **Serverless Architecture:** Designed an application using managed AWS services without managing traditional application servers.
-- **Cloud Service Integration:** Integrated CloudFront, S3, Cognito, API Gateway, Lambda, DynamoDB and CloudWatch.
-- **Authentication and Authorisation:** Implemented Cognito-based authentication, JWT validation and backend household membership and role checks.
-- **API Development:** Developed an HTTP API using API Gateway and Lambda to support application operations.
-- **Database Management:** Implemented DynamoDB-based application data management and household membership lookups.
-- **Automated Testing:** Established frontend, backend and browser-based end-to-end testing using Vitest and Playwright.
-- **Continuous Integration:** Implemented GitHub Actions to automate code validation, testing and application builds.
-- **Operational Visibility:** Used CloudWatch logs and standard metrics to monitor backend activity.
+I also implemented secure authentication and role-based access, developed backend APIs, managed application data, and introduced automated testing and GitHub Actions for continuous integration.
 
-### 4.2 Business Value
+**4.2 Business Value**
 
-FamilyTrip provides a shared household environment to support collaborative family trip planning, with a foundation for extending the experience through additional planning and budgeting capabilities.
+FamilyTrip provides a shared platform where family members can plan and organise trips together.
 
-Its household-based approach provides a foundation for:
+It supports household management, member invitations and different access roles. Its AWS foundation also allows scope for future features such as itinerary planning, budgeting and document management.
 
-- **Centralised Collaboration:** A shared application environment for household members.
-- **Role-Based Access:** Different levels of access for owners, members and viewers.
-- **Controlled Membership:** Owners can manage membership and assign appropriate roles.
-- **Secure Access:** Authentication and backend authorisation help protect household information.
-- **Future Extensibility:** The serverless foundation provides scope to expand into richer trip planning, itinerary management, budgeting and document management capabilities.
+**4.3 Key Learnings**
 
-### 4.3 Key Learnings
+Building FamilyTrip helped me overcome practical challenges in cloud application development, including Cognito authentication, API Gateway CORS and JWT authorisation, DynamoDB data access and Lambda deployment.
 
-Building FamilyTrip provided valuable practical experience in designing, developing and deploying an AWS serverless application.
+I also gained experience troubleshooting IAM permissions, GitHub Actions CI failures and end-to-end test issues.
 
-Key learnings include:
-
-- **Architecture Design:** Understanding how individual managed cloud services work together to deliver an end-to-end application.
-- **Authentication and Security:** Implementing Cognito authentication, JWT-based API authorisation and server-side permission checks.
-- **DynamoDB Design:** Understanding data modelling, access patterns and the importance of efficient queries.
-- **Serverless Development:** Building and debugging Lambda-based backend services and integrating them with API Gateway.
-- **Testing and Quality:** Using multiple levels of automated testing to identify integration and application issues.
-- **CI Implementation:** Troubleshooting GitHub Actions workflow dependencies and establishing reliable automated validation.
-- **Cost Awareness:** Considering AWS service usage, operational overhead and cost-conscious architectural choices.
-- **Deployment and Operations:** Understanding the practical steps involved in building, packaging, deploying and monitoring a cloud application.
-
-FamilyTrip represents an ongoing cloud learning journey, combining practical AWS implementation with architectural thinking, problem-solving and continuous improvement.
+These challenges taught me the importance of secure design, thorough testing and balancing reliability, maintainability and cost when building cloud applications.
