@@ -4,7 +4,7 @@
 
 FamilyTrip is a serverless web application designed to help families and friends organise and manage shared trips and holidays. Built using AWS cloud services, the application provides a foundation for household-based collaboration, user authentication, membership management and role-based access. Users can create households and add members with different permissions, including Owner, Member and Viewer.
 
-I built FamilyTrip as a practical cloud engineering project to apply my AWS knowledge to a real-world application. My objective was to gain hands-on experience designing a serverless architecture, integrating managed AWS services, implementing secure authentication and authorisation, developing backend APIs, managing application data and establishing automated testing and continuous integration. The project also gave me an opportunity to make practical architectural decisions around scalability, security, maintainability and cost optimisation.
+I created FamilyTrip to make family trip planning easier by giving members a shared platform to collaborate and organise their trips. I used AWS to design and build a secure, scalable and cost-effective serverless architecture, applying the AWS Well-Architected Framework principles through practical implementation.
 
 ---
 
