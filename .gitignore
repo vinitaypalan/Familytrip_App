@@ -20,8 +20,18 @@ npm-debug.log*
 # Deployment archives
 *.zip
 
+# Editor and backup files
+*.backup
+*.corrupted
+*.bak
+*.tmp.*
+
 # TypeScript
 *.tsbuildinfo
+
+# Kiro and AI workflow metadata (workspace-local only)
+.agents/
+.kiro/
 
 # Environment configuration
 .env
