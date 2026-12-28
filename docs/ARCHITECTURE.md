@@ -2,8 +2,8 @@
 
 **Status:** Proposed logical architecture for review; not an infrastructure
 deployment specification  
-**Related requirements:** [PRODUCT_REQUIREMENTS.md](./PRODUCT_REQUIREMENTS.md),
-[SECURITY_MODEL.md](./SECURITY_MODEL.md)
+**Related documents:** [PRODUCT_REQUIREMENTS.md](./PRODUCT_REQUIREMENTS.md),
+[SECURITY_MODEL.md](./SECURITY_MODEL.md), [ARCHITECTURE_DIAGRAM.md](./ARCHITECTURE_DIAGRAM.md)
 
 ## 1. Architecture principles
 

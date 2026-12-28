@@ -1,0 +1,2251 @@
+openapi: 3.1.0
+info:
+  title: FamilyTrip API
+  version: 1.0.0-proposed
+  description: |
+    The API contract includes future MVP operations. The implemented subset is
+    authentication/household/membership/invitations and private document
+    handling; planning, export and deletion operations remain unimplemented. No AWS deployment has
+    occurred.
+    Every operation requires a Cognito JWT validated by API Gateway. The
+    backend derives the actor from validated claims, checks current
+    household-specific membership and role, requires an active household, and
+    verifies every child resource belongs to the path household and parent.
+servers:
+  - url: https://api.familytrip.example/v1
+    description: Placeholder; deployment hostname is not approved.
+security:
+  - CognitoJWT: []
+tags:
+  - name: Account
+    description: Current user's minimal profile, memberships and deletion.
+  - name: Households
+    description: Household metadata and lifecycle.
+  - name: Memberships
+    description: Household-scoped roles, leaving and ownership transfer.
+  - name: Invitations
+    description: Owner-managed, verified-email-bound, one-time invitations.
+  - name: Trips
+    description: Household trips, dates, time zones and budgets.
+  - name: Itinerary
+    description: Dated trip activities.
+  - name: Expenses
+    description: Integer minor-unit trip expenses.
+  - name: Packing
+    description: Trip packing lists and items.
+  - name: Documents
+    description: Private booking document metadata and authorised URLs.
+  - name: Exports
+    description: Authorised personal and household data exports.
+paths:
+  /me:
+    get:
+      tags: [Account]
+      operationId: getCurrentUser
+      summary: Get the caller's minimal profile
+      description: Actor is derived from the validated JWT `sub`.
+      responses:
+        "200":
+          description: Current user's minimal profile.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserProfile"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+    delete:
+      tags: [Account]
+      operationId: deleteCurrentUser
+      summary: Start account deletion
+      description: |
+        Authenticated account owner only. Reject while active household
+        memberships remain. Set the account state to `DELETION_PENDING` before
+        revoking sessions; protected operations reject that state. Account
+        identity is derived from JWT claims.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AccountDeletionRequest"
+      responses:
+        "202":
+          description: Deletion accepted and scheduled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeletionJob"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /me/households:
+    get:
+      tags: [Account]
+      operationId: listMyHouseholds
+      summary: List the caller's active household memberships
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: Page of the caller's memberships.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MembershipPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /me/exports:
+    post:
+      tags: [Exports]
+      operationId: createPersonalExport
+      summary: Request an export of the caller's profile and memberships
+      description: Excludes other users' personal data and shared household content.
+      responses:
+        "202":
+          description: Personal export job created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExportJob"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /me/exports/{exportId}:
+    get:
+      tags: [Exports]
+      operationId: getPersonalExport
+      summary: Get status or download intent for the caller's personal export
+      parameters:
+        - $ref: "#/components/parameters/ExportId"
+      responses:
+        "200":
+          description: Export status; download URL is present only while ready.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExportJob"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "410":
+          $ref: "#/components/responses/Gone"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /households:
+    post:
+      tags: [Households]
+      operationId: createHousehold
+      summary: Create a household and its initial Owner membership
+      description: |
+        Requires a verified account. The server derives the creator from JWT
+        `sub`; client-supplied user IDs and roles are ignored/rejected.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HouseholdCreateRequest"
+      responses:
+        "201":
+          description: Household and initial Owner membership created atomically.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HouseholdWithMembership"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /households/{householdId}:
+    parameters:
+      - $ref: "#/components/parameters/HouseholdId"
+    get:
+      tags: [Households]
+      operationId: getHousehold
+      summary: Get a household
+      description: Any active household member. Inaccessible and absent IDs share a 404 response.
+      responses:
+        "200":
+          description: Household details.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Household"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+    patch:
+      tags: [Households]
+      operationId: updateHousehold
+      summary: Update household settings
+      description: Owner only; checks active membership before update.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HouseholdUpdateRequest"
+      responses:
+        "200":
+          description: Updated household.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Household"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+    delete:
+      tags: [Households]
+      operationId: deleteHousehold
+      summary: Revoke access and schedule household deletion
+      description: |
+        Owner only. Application access and issuance of new file URLs stop
+        immediately. A previously issued presigned URL may remain usable until
+        its five-minute maximum expiry. The user must confirm the current name;
+        the UI must offer export and explain the proposed deletion grace period.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HouseholdDeletionRequest"
+      responses:
+        "202":
+          description: Application access revoked; cleanup scheduled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeletionJob"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /households/{householdId}/members:
+    parameters:
+      - $ref: "#/components/parameters/HouseholdId"
+    get:
+      tags: [Memberships]
+      operationId: listHouseholdMembers
+      summary: List household memberships
+      description: Any active member; the roster index is eventually consistent.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: Page of household memberships.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MembershipPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /households/{householdId}/members/me:
+    parameters:
+      - $ref: "#/components/parameters/HouseholdId"
+    delete:
+      tags: [Memberships]
+      operationId: leaveHousehold
+      summary: Leave the household
+      description: |
+        Uses JWT `sub` for the departing member. A final Owner cannot leave;
+        transfer ownership or delete the household first.
+      responses:
+        "204":
+          description: Membership removed.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /households/{householdId}/members/{userId}:
+    parameters:
+      - $ref: "#/components/parameters/HouseholdId"
+      - $ref: "#/components/parameters/UserId"
+    patch:
+      tags: [Memberships]
+      operationId: changeMemberRole
+      summary: Change an active member's role
+      description: |
+        Owner only. `userId` selects a target membership in this household; it
+        is never accepted as caller identity. Target must not be the caller;
+        use ownership transfer to change the caller's own role. Role changes
+        are transactional with the owner-count guard.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MemberRoleRequest"
+      responses:
+        "200":
+          description: Updated membership.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Membership"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+    delete:
+      tags: [Memberships]
+      operationId: removeHouseholdMember
+      summary: Remove another household member
+      description: |
+        Owner only; target must not be the caller. Use `/members/me` to leave.
+        Removal of an Owner uses the atomic last-Owner guard.
+      responses:
+        "204":
+          description: Membership removed.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /households/{householdId}/ownership-transfers:
+    parameters:
+      - $ref: "#/components/parameters/HouseholdId"
+    post:
+      tags: [Memberships]
+      operationId: transferOwnership
+      summary: Promote an active member and choose the initiating Owner's next role
+      description: Both membership changes and owner-count update are atomic.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OwnershipTransferRequest"
+      responses:
+        "200":
+          description: Ownership transfer completed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OwnershipTransfer"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /households/{householdId}/invitations:
+    parameters:
+      - $ref: "#/components/parameters/HouseholdId"
+    get:
+      tags: [Invitations]
+      operationId: listInvitations
+      summary: List pending invitations
+      description: Owner only. Never returns raw invitation tokens.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: Page of pending invitations.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InvitationPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+    post:
+      tags: [Invitations]
+      operationId: createInvitation
+      summary: Invite a person as Member or Viewer
+      description: |
+        Owner only. A high-entropy token is stored as a digest and delivered
+        through a server-side adapter; the raw token is not returned. Proposed
+        expiry is seven days.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InvitationCreateRequest"
+      responses:
+        "201":
+          description: Invitation created and queued for delivery.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Invitation"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /households/{householdId}/invitations/{invitationId}:
+    parameters:
+      - $ref: "#/components/parameters/HouseholdId"
+      - $ref: "#/components/parameters/InvitationId"
+    delete:
+      tags: [Invitations]
+      operationId: revokeInvitation
+      summary: Revoke a pending invitation
+      description: Owner only; invalidate invitation and email lock atomically.
+      responses:
+        "204":
+          description: Invitation revoked.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /invitations/accept:
+    post:
+      tags: [Invitations]
+      operationId: acceptInvitation
+      summary: Accept a single-use invitation
+      description: |
+        Requires an authenticated account with verified email. Hash the token,
+        compare email to the validated JWT claim, check inviter and recipient
+        accounts and household active state, and use a conditional transaction
+        to consume the invitation and create one membership. The email lock
+        must still point to this invite. Never accept from a GET/link-preview
+        request.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InvitationAcceptRequest"
+      responses:
+        "200":
+          description: Invitation accepted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AcceptedInvitation"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "410":
+          $ref: "#/components/responses/Gone"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /households/{householdId}/trips:
+    parameters:
+      - $ref: "#/components/parameters/HouseholdId"
+    get:
+      tags: [Trips]
+      operationId: listTrips
+      summary: List trips in a household
+      description: Any active household member; uses a paginated partition Query.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: Page of trips.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TripPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+    post:
+      tags: [Trips]
+      operationId: createTrip
+      summary: Create a trip
+      description: Owner or Member only. Household and creator are derived/verified server-side.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TripCreateRequest"
+      responses:
+        "201":
+          description: Trip created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Trip"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /households/{householdId}/trips/{tripId}:
+    parameters:
+      - $ref: "#/components/parameters/HouseholdId"
+      - $ref: "#/components/parameters/TripId"
+    get:
+      tags: [Trips]
+      operationId: getTrip
+      summary: Get a trip
+      description: Any active member; target trip must belong to this household.
+      responses:
+        "200":
+          description: Trip details.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Trip"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+    patch:
+      tags: [Trips]
+      operationId: updateTrip
+      summary: Update trip details, time zone or budget
+      description: Owner or Member only. Reject currency change if expenses exist.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TripUpdateRequest"
+      responses:
+        "200":
+          description: Updated trip.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Trip"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+    delete:
+      tags: [Trips]
+      operationId: deleteTrip
+      summary: Hide trip immediately and schedule child cleanup
+      description: Owner or Member only; trip and every child must be in this household.
+      responses:
+        "202":
+          description: Trip deletion accepted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeletionJob"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /households/{householdId}/trips/{tripId}/itinerary:
+    parameters:
+      - $ref: "#/components/parameters/HouseholdId"
+      - $ref: "#/components/parameters/TripId"
+    get:
+      tags: [Itinerary]
+      operationId: listItineraryActivities
+      summary: List a trip's itinerary activities
+      description: Any active member; verifies the trip belongs to the household.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: Activities ordered by local date and time.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ActivityPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+    post:
+      tags: [Itinerary]
+      operationId: createItineraryActivity
+      summary: Add an itinerary activity
+      description: Owner or Member only; validate time values against trip time zone.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ActivityCreateRequest"
+      responses:
+        "201":
+          description: Activity created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ItineraryActivity"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /households/{householdId}/trips/{tripId}/itinerary/{activityId}:
+    parameters:
+      - $ref: "#/components/parameters/HouseholdId"
+      - $ref: "#/components/parameters/TripId"
+      - $ref: "#/components/parameters/ActivityId"
+    patch:
+      tags: [Itinerary]
+      operationId: updateItineraryActivity
+      summary: Update an itinerary activity
+      description: Owner or Member only; activity must belong to the path trip and household.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ActivityUpdateRequest"
+      responses:
+        "200":
+          description: Updated activity.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ItineraryActivity"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+    delete:
+      tags: [Itinerary]
+      operationId: deleteItineraryActivity
+      summary: Delete an itinerary activity
+      description: Owner or Member only; verify activity parent chain before deletion.
+      responses:
+        "204":
+          description: Activity deleted.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /households/{householdId}/trips/{tripId}/expenses:
+    parameters:
+      - $ref: "#/components/parameters/HouseholdId"
+      - $ref: "#/components/parameters/TripId"
+    get:
+      tags: [Expenses]
+      operationId: listExpenses
+      summary: List trip expenses
+      description: Any active member; amounts are integer minor units with currency codes.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: Page of expenses.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExpensePage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+    post:
+      tags: [Expenses]
+      operationId: createExpense
+      summary: Record an expense
+      description: Owner or Member only; expense currency must equal the trip currency.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ExpenseCreateRequest"
+      responses:
+        "201":
+          description: Expense created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Expense"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /households/{householdId}/trips/{tripId}/expenses/{expenseId}:
+    parameters:
+      - $ref: "#/components/parameters/HouseholdId"
+      - $ref: "#/components/parameters/TripId"
+      - $ref: "#/components/parameters/ExpenseId"
+    patch:
+      tags: [Expenses]
+      operationId: updateExpense
+      summary: Update an expense
+      description: Owner or Member only; verify expense and trip share the household.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ExpenseUpdateRequest"
+      responses:
+        "200":
+          description: Updated expense.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Expense"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+    delete:
+      tags: [Expenses]
+      operationId: deleteExpense
+      summary: Delete an expense
+      description: Owner or Member only; verify expense and trip parent chain.
+      responses:
+        "204":
+          description: Expense deleted.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /households/{householdId}/trips/{tripId}/packing-lists:
+    parameters:
+      - $ref: "#/components/parameters/HouseholdId"
+      - $ref: "#/components/parameters/TripId"
+    get:
+      tags: [Packing]
+      operationId: listPackingLists
+      summary: List trip packing lists
+      description: Any active member; verifies trip membership and ownership.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: Page of packing lists.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PackingListPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+    post:
+      tags: [Packing]
+      operationId: createPackingList
+      summary: Create a packing list
+      description: Owner or Member only; parent trip must belong to household.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PackingListCreateRequest"
+      responses:
+        "201":
+          description: Packing list created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PackingList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /households/{householdId}/trips/{tripId}/packing-lists/{listId}:
+    parameters:
+      - $ref: "#/components/parameters/HouseholdId"
+      - $ref: "#/components/parameters/TripId"
+      - $ref: "#/components/parameters/ListId"
+    patch:
+      tags: [Packing]
+      operationId: updatePackingList
+      summary: Rename a packing list
+      description: Owner or Member only; list must belong to path trip and household.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PackingListUpdateRequest"
+      responses:
+        "200":
+          description: Updated packing list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PackingList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+    delete:
+      tags: [Packing]
+      operationId: deletePackingList
+      summary: Hide a packing list and schedule item cleanup
+      description: Owner or Member only; verify list parent chain.
+      responses:
+        "202":
+          description: Packing-list deletion accepted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeletionJob"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /households/{householdId}/trips/{tripId}/packing-lists/{listId}/items:
+    parameters:
+      - $ref: "#/components/parameters/HouseholdId"
+      - $ref: "#/components/parameters/TripId"
+      - $ref: "#/components/parameters/ListId"
+    get:
+      tags: [Packing]
+      operationId: listPackingItems
+      summary: List items in a packing list
+      description: Any active member; verifies item parent list and trip.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: Page of packing items.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PackingItemPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+    post:
+      tags: [Packing]
+      operationId: createPackingItem
+      summary: Add an item to a packing list
+      description: Owner or Member only; optional assignee must be an active household member.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PackingItemCreateRequest"
+      responses:
+        "201":
+          description: Packing item created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PackingItem"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/Unprocessable"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /households/{householdId}/trips/{tripId}/packing-lists/{listId}/items/{itemId}:
+    parameters:
+      - $ref: "#/components/parameters/HouseholdId"
+      - $ref: "#/components/parameters/TripId"
+      - $ref: "#/components/parameters/ListId"
+      - $ref: "#/components/parameters/ItemId"
+    patch:
+      tags: [Packing]
+      operationId: updatePackingItem
+      summary: Update a packing item or packed state
+      description: Owner or Member only; verify item, list and trip in the household.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PackingItemUpdateRequest"
+      responses:
+        "200":
+          description: Updated packing item.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PackingItem"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/Unprocessable"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+    delete:
+      tags: [Packing]
+      operationId: deletePackingItem
+      summary: Remove a packing item
+      description: Owner or Member only; verify item parent chain.
+      responses:
+        "204":
+          description: Packing item removed.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /households/{householdId}/documents/uploads:
+    parameters:
+      - $ref: "#/components/parameters/HouseholdId"
+    post:
+      tags: [Documents]
+      operationId: createDocumentUpload
+      summary: Authorise a private document upload
+      description: |
+        Owner or Member only. Backend chooses the opaque S3 key and creates an
+        S3 presigned POST only after membership and optional trip checks. The
+        policy requires the exact approved content type and declared size,
+        with a 10 MiB maximum. URL lifetime is five minutes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DocumentUploadRequest"
+      responses:
+        "201":
+          description: Pending metadata and short-lived S3 POST form fields.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UploadIntent"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/TooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /households/{householdId}/documents:
+    parameters:
+      - $ref: "#/components/parameters/HouseholdId"
+    get:
+      tags: [Documents]
+      operationId: listDocuments
+      summary: List document metadata
+      description: |
+        Any active member. Viewers receive AVAILABLE metadata only. Owners and
+        Members also receive PENDING_UPLOAD and DELETE_PENDING records so they
+        can clean up abandoned uploads or retry deletion. DELETED tombstones,
+        S3 keys and signed URLs are never returned.
+      parameters:
+        - name: tripId
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/Id"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: Page of available or authorised unresolved document metadata.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DocumentPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /households/{householdId}/documents/{documentId}/complete:
+    parameters:
+      - $ref: "#/components/parameters/HouseholdId"
+      - $ref: "#/components/parameters/DocumentId"
+    post:
+      tags: [Documents]
+      operationId: completeDocumentUpload
+      summary: Verify and complete an upload
+      description: |
+        Owner or Member only; server verifies object size and content type with
+        S3 HEAD metadata before marking metadata AVAILABLE. It records the
+        verified S3 version ID; subsequent downloads are pinned to this version
+        so replaying the still-valid upload form cannot replace the verified
+        file served. This does not inspect file bytes. Expired and mismatched
+        uploads are not made available.
+      responses:
+        "200":
+          description: Available document metadata.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DocumentMetadata"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "410":
+          $ref: "#/components/responses/Gone"
+        "413":
+          $ref: "#/components/responses/TooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /households/{householdId}/documents/{documentId}/download:
+    parameters:
+      - $ref: "#/components/parameters/HouseholdId"
+      - $ref: "#/components/parameters/DocumentId"
+    post:
+      tags: [Documents]
+      operationId: createDocumentDownload
+      summary: Authorise a private document download
+      description: |
+        Owner or Member only. Viewers cannot download. Verify the exact S3
+        version recorded at completion before signing its object-specific,
+        attachment-only URL, valid for five minutes. If that object version is
+        missing or mismatched, remove all versions, tombstone metadata and
+        return Not Found without issuing a URL.
+      responses:
+        "200":
+          description: Short-lived download intent.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DownloadIntent"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /households/{householdId}/documents/{documentId}:
+    parameters:
+      - $ref: "#/components/parameters/HouseholdId"
+      - $ref: "#/components/parameters/DocumentId"
+    delete:
+      tags: [Documents]
+      operationId: deleteDocument
+      summary: Revoke application access and delete private object versions
+      description: |
+        Owner or Member only. Mark DELETE_PENDING before deleting all versions
+        of the exact opaque S3 key. The operation is safe to retry if an object
+        is already absent. No new download URLs are issued; a previously issued
+        URL may remain usable until its five-minute maximum expiry.
+      responses:
+        "204":
+          description: Object versions removed and metadata tombstoned.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /households/{householdId}/exports:
+    parameters:
+      - $ref: "#/components/parameters/HouseholdId"
+    post:
+      tags: [Exports]
+      operationId: createHouseholdExport
+      summary: Request a household export
+      description: |
+        Proposed only. Viewer access is unresolved because the archive includes
+        booking-document contents. Do not implement until policy decides
+        whether to exclude documents or deny Viewer exports.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HouseholdExportRequest"
+      responses:
+        "202":
+          description: Export queued.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExportJob"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+  /households/{householdId}/exports/{exportId}:
+    parameters:
+      - $ref: "#/components/parameters/HouseholdId"
+      - $ref: "#/components/parameters/ExportId"
+    get:
+      tags: [Exports]
+      operationId: getHouseholdExport
+      summary: Check export status or retrieve a private download intent
+      description: Requesting member only; membership and requester are rechecked on every retrieval.
+      responses:
+        "200":
+          description: Export job status and, while ready, a short-lived URL.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExportJob"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "410":
+          $ref: "#/components/responses/Gone"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+
+components:
+  securitySchemes:
+    CognitoJWT:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Cognito JWT validated by API Gateway; roles remain server-side household membership data.
+  parameters:
+    HouseholdId:
+      name: householdId
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Id"
+    UserId:
+      name: userId
+      in: path
+      required: true
+      description: Target Cognito subject only; never caller identity or authority.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+    TripId:
+      name: tripId
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Id"
+    ActivityId:
+      name: activityId
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Id"
+    ExpenseId:
+      name: expenseId
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Id"
+    ListId:
+      name: listId
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Id"
+    ItemId:
+      name: itemId
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Id"
+    DocumentId:
+      name: documentId
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Id"
+    InvitationId:
+      name: invitationId
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Id"
+    ExportId:
+      name: exportId
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Id"
+    Limit:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 25
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 2048
+  responses:
+    BadRequest:
+      description: Invalid JSON, field, range, cursor or request shape.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Unauthorized:
+      description: Missing, invalid, expired or untrusted JWT.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Forbidden:
+      description: Authenticated caller lacks the required role or verified email does not match.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    NotFound:
+      description: Resource is absent or inaccessible; existence is not disclosed.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Conflict:
+      description: State, concurrency, currency or last-Owner invariant conflict.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Gone:
+      description: Invitation or export capability expired, consumed, revoked or expired.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    TooLarge:
+      description: Upload exceeds configured request or file-size limit.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    UnsupportedMediaType:
+      description: Document type is not in the approved allowlist.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Unprocessable:
+      description: A semantically valid field refers to an invalid household member.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Unavailable:
+      description: Invitation delivery or another required service is temporarily unavailable.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    UnexpectedError:
+      description: Unexpected server or dependency failure; response includes a request ID only.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+  schemas:
+    Id:
+      type: string
+      format: uuid
+    Role:
+      type: string
+      enum: [OWNER, MEMBER, VIEWER]
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, requestId]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+            requestId:
+              type: string
+            fieldErrors:
+              type: object
+              additionalProperties:
+                type: string
+    UserProfile:
+      type: object
+      required: [userId]
+      properties:
+        userId:
+          type: string
+          description: Cognito subject derived from the validated JWT.
+        displayName:
+          type: string
+          maxLength: 80
+    Household:
+      type: object
+      required: [householdId, name, status, createdAt, updatedAt]
+      properties:
+        householdId:
+          $ref: "#/components/schemas/Id"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+        status:
+          type: string
+          enum: [ACTIVE, DELETION_PENDING]
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    HouseholdCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+    HouseholdUpdateRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+    HouseholdWithMembership:
+      type: object
+      required: [household, membership]
+      properties:
+        household:
+          $ref: "#/components/schemas/Household"
+        membership:
+          $ref: "#/components/schemas/Membership"
+    HouseholdDeletionRequest:
+      type: object
+      additionalProperties: false
+      required: [confirmationName, confirmPermanentDeletion]
+      properties:
+        confirmationName:
+          type: string
+          minLength: 1
+          maxLength: 80
+        confirmPermanentDeletion:
+          type: boolean
+          const: true
+    Membership:
+      type: object
+      required: [householdId, userId, role, status, joinedAt]
+      properties:
+        householdId:
+          $ref: "#/components/schemas/Id"
+        userId:
+          type: string
+        role:
+          $ref: "#/components/schemas/Role"
+        status:
+          type: string
+          enum: [ACTIVE, REMOVED]
+        displayName:
+          type: string
+          maxLength: 80
+        joinedAt:
+          type: string
+          format: date-time
+    MembershipPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Membership"
+        nextCursor:
+          type: string
+    MemberRoleRequest:
+      type: object
+      additionalProperties: false
+      required: [role]
+      properties:
+        role:
+          $ref: "#/components/schemas/Role"
+    OwnershipTransferRequest:
+      type: object
+      additionalProperties: false
+      required: [targetUserId, actorNextRole]
+      properties:
+        targetUserId:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Target active member, not the caller identity.
+        actorNextRole:
+          type: string
+          enum: [OWNER, MEMBER]
+    OwnershipTransfer:
+      type: object
+      required: [targetMembership, actorMembership]
+      properties:
+        targetMembership:
+          $ref: "#/components/schemas/Membership"
+        actorMembership:
+          $ref: "#/components/schemas/Membership"
+    Invitation:
+      type: object
+      required: [invitationId, householdId, email, role, status, expiresAt]
+      properties:
+        invitationId:
+          $ref: "#/components/schemas/Id"
+        householdId:
+          $ref: "#/components/schemas/Id"
+        email:
+          type: string
+          format: email
+        role:
+          type: string
+          enum: [MEMBER, VIEWER]
+        status:
+          type: string
+          enum: [PENDING]
+        expiresAt:
+          type: string
+          format: date-time
+    InvitationPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Invitation"
+        nextCursor:
+          type: string
+    InvitationCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [email, role]
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+        role:
+          type: string
+          enum: [MEMBER, VIEWER]
+    InvitationAcceptRequest:
+      type: object
+      additionalProperties: false
+      required: [token]
+      properties:
+        token:
+          type: string
+          minLength: 32
+          maxLength: 256
+          writeOnly: true
+    AcceptedInvitation:
+      type: object
+      required: [household, membership]
+      properties:
+        household:
+          $ref: "#/components/schemas/Household"
+        membership:
+          $ref: "#/components/schemas/Membership"
+    Trip:
+      type: object
+      required: [tripId, householdId, name, startDate, endDate, timeZone, currencyCode, status]
+      properties:
+        tripId:
+          $ref: "#/components/schemas/Id"
+        householdId:
+          $ref: "#/components/schemas/Id"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        destination:
+          type: string
+          maxLength: 200
+        startDate:
+          type: string
+          format: date
+        endDate:
+          type: string
+          format: date
+        timeZone:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: IANA time-zone identifier.
+        currencyCode:
+          $ref: "#/components/schemas/CurrencyCode"
+        budgetMinor:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 9007199254740991
+        status:
+          type: string
+          enum: [PLANNING, CONFIRMED, COMPLETED, ARCHIVED]
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    TripCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name, startDate, endDate, timeZone, currencyCode]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        destination:
+          type: string
+          maxLength: 200
+        startDate:
+          type: string
+          format: date
+        endDate:
+          type: string
+          format: date
+        timeZone:
+          type: string
+          minLength: 1
+          maxLength: 64
+        currencyCode:
+          $ref: "#/components/schemas/CurrencyCode"
+        budgetMinor:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 9007199254740991
+    TripUpdateRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        destination:
+          type: string
+          maxLength: 200
+        startDate:
+          type: string
+          format: date
+        endDate:
+          type: string
+          format: date
+        timeZone:
+          type: string
+          minLength: 1
+          maxLength: 64
+        currencyCode:
+          $ref: "#/components/schemas/CurrencyCode"
+        budgetMinor:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 9007199254740991
+        status:
+          type: string
+          enum: [PLANNING, CONFIRMED, COMPLETED, ARCHIVED]
+    TripPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Trip"
+        nextCursor:
+          type: string
+    ItineraryActivity:
+      type: object
+      required: [activityId, tripId, title, localDate]
+      properties:
+        activityId:
+          $ref: "#/components/schemas/Id"
+        tripId:
+          $ref: "#/components/schemas/Id"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 160
+        localDate:
+          type: string
+          format: date
+        startsAt:
+          type: string
+          format: date-time
+          description: RFC 3339 instant normalised to UTC.
+        endsAt:
+          type: string
+          format: date-time
+          description: RFC 3339 instant normalised to UTC; later than startsAt.
+        locationText:
+          type: string
+          maxLength: 200
+        notes:
+          type: string
+          maxLength: 4000
+    ActivityCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [title, localDate]
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 160
+        localDate:
+          type: string
+          format: date
+        startsAt:
+          type: string
+          format: date-time
+        endsAt:
+          type: string
+          format: date-time
+        locationText:
+          type: string
+          maxLength: 200
+        notes:
+          type: string
+          maxLength: 4000
+    ActivityUpdateRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 160
+        localDate:
+          type: string
+          format: date
+        startsAt:
+          type: string
+          format: date-time
+        endsAt:
+          type: string
+          format: date-time
+        locationText:
+          type: string
+          maxLength: 200
+        notes:
+          type: string
+          maxLength: 4000
+    ActivityPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ItineraryActivity"
+        nextCursor:
+          type: string
+    CurrencyCode:
+      type: string
+      pattern: "^[A-Z]{3}$"
+      description: Must also be present in the supported ISO 4217 currency list.
+    Expense:
+      type: object
+      required: [expenseId, tripId, amountMinor, currencyCode, expenseDate, description, createdBy]
+      properties:
+        expenseId:
+          $ref: "#/components/schemas/Id"
+        tripId:
+          $ref: "#/components/schemas/Id"
+        amountMinor:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 9007199254740991
+        currencyCode:
+          $ref: "#/components/schemas/CurrencyCode"
+        expenseDate:
+          type: string
+          format: date
+        description:
+          type: string
+          minLength: 1
+          maxLength: 240
+        category:
+          type: string
+          maxLength: 80
+        createdBy:
+          type: string
+          description: Cognito subject derived by the server.
+    ExpenseCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [amountMinor, currencyCode, expenseDate, description]
+      properties:
+        amountMinor:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 9007199254740991
+        currencyCode:
+          $ref: "#/components/schemas/CurrencyCode"
+        expenseDate:
+          type: string
+          format: date
+        description:
+          type: string
+          minLength: 1
+          maxLength: 240
+        category:
+          type: string
+          maxLength: 80
+    ExpenseUpdateRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        amountMinor:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 9007199254740991
+        currencyCode:
+          $ref: "#/components/schemas/CurrencyCode"
+        expenseDate:
+          type: string
+          format: date
+        description:
+          type: string
+          minLength: 1
+          maxLength: 240
+        category:
+          type: string
+          maxLength: 80
+    ExpensePage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Expense"
+        nextCursor:
+          type: string
+    PackingList:
+      type: object
+      required: [listId, tripId, name]
+      properties:
+        listId:
+          $ref: "#/components/schemas/Id"
+        tripId:
+          $ref: "#/components/schemas/Id"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+    PackingListCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+    PackingListUpdateRequest:
+      $ref: "#/components/schemas/PackingListCreateRequest"
+    PackingListPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/PackingList"
+        nextCursor:
+          type: string
+    PackingItem:
+      type: object
+      required: [itemId, listId, label, isPacked]
+      properties:
+        itemId:
+          $ref: "#/components/schemas/Id"
+        listId:
+          $ref: "#/components/schemas/Id"
+        label:
+          type: string
+          minLength: 1
+          maxLength: 160
+        quantity:
+          type: string
+          maxLength: 40
+        note:
+          type: string
+          maxLength: 500
+        isPacked:
+          type: boolean
+        assigneeUserId:
+          type: string
+          maxLength: 128
+    PackingItemCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [label]
+      properties:
+        label:
+          type: string
+          minLength: 1
+          maxLength: 160
+        quantity:
+          type: string
+          maxLength: 40
+        note:
+          type: string
+          maxLength: 500
+        isPacked:
+          type: boolean
+          default: false
+        assigneeUserId:
+          type: string
+          maxLength: 128
+    PackingItemUpdateRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        label:
+          type: string
+          minLength: 1
+          maxLength: 160
+        quantity:
+          type: string
+          maxLength: 40
+        note:
+          type: string
+          maxLength: 500
+        isPacked:
+          type: boolean
+        assigneeUserId:
+          type: string
+          maxLength: 128
+    PackingItemPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/PackingItem"
+        nextCursor:
+          type: string
+    DocumentMetadata:
+      type: object
+      required: [documentId, householdId, fileName, contentType, sizeBytes, status, uploadedBy, createdAt, updatedAt]
+      properties:
+        documentId:
+          $ref: "#/components/schemas/Id"
+        householdId:
+          $ref: "#/components/schemas/Id"
+        tripId:
+          $ref: "#/components/schemas/Id"
+        fileName:
+          type: string
+          maxLength: 255
+        contentType:
+          type: string
+          maxLength: 127
+        sizeBytes:
+          type: integer
+          format: int64
+          minimum: 1
+        status:
+          type: string
+          enum: [PENDING_UPLOAD, AVAILABLE, DELETE_PENDING, DELETED]
+        uploadedBy:
+          type: string
+          maxLength: 128
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    DocumentUploadRequest:
+      type: object
+      additionalProperties: false
+      required: [fileName, contentType, sizeBytes]
+      properties:
+        fileName:
+          type: string
+          minLength: 1
+          maxLength: 255
+        contentType:
+          type: string
+          enum:
+            - application/pdf
+            - image/jpeg
+            - image/png
+            - application/vnd.openxmlformats-officedocument.wordprocessingml.document
+        sizeBytes:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 10485760
+        tripId:
+          $ref: "#/components/schemas/Id"
+    UploadIntent:
+      type: object
+      required: [document, method, uploadUrl, fields, expiresAt]
+      properties:
+        document:
+          $ref: "#/components/schemas/DocumentMetadata"
+        method:
+          type: string
+          const: POST
+        uploadUrl:
+          type: string
+          format: uri
+        fields:
+          type: object
+          additionalProperties:
+            type: string
+          description: |
+            Send all returned fields unchanged and append the selected file as
+            the `file` field in a multipart POST to uploadUrl.
+        expiresAt:
+          type: string
+          format: date-time
+    DownloadIntent:
+      type: object
+      required: [downloadUrl, expiresAt]
+      properties:
+        downloadUrl:
+          type: string
+          format: uri
+        expiresAt:
+          type: string
+          format: date-time
+    DocumentPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/DocumentMetadata"
+        nextCursor:
+          type: string
+    HouseholdExportRequest:
+      type: object
+      additionalProperties: false
+      required: [acknowledgeDocumentsIncluded]
+      properties:
+        acknowledgeDocumentsIncluded:
+          type: boolean
+          const: true
+    ExportJob:
+      type: object
+      required: [exportId, status, expiresAt]
+      properties:
+        exportId:
+          $ref: "#/components/schemas/Id"
+        status:
+          type: string
+          enum: [QUEUED, PROCESSING, READY, FAILED, EXPIRED]
+        expiresAt:
+          type: string
+          format: date-time
+        downloadUrl:
+          type: string
+          format: uri
+        downloadUrlExpiresAt:
+          type: string
+          format: date-time
+    DeletionJob:
+      type: object
+      required: [jobId, status]
+      properties:
+        jobId:
+          $ref: "#/components/schemas/Id"
+        status:
+          type: string
+          enum: [PENDING, PROCESSING, COMPLETE, FAILED]
+        scheduledPurgeAt:
+          type: string
+          format: date-time
+    AccountDeletionRequest:
+      type: object
+      additionalProperties: false
+      required: [confirmDeletion]
+      properties:
+        confirmDeletion:
+          type: boolean
+          const: true

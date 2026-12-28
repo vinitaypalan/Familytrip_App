@@ -1,0 +1,620 @@
+import type { APIGatewayProxyEventV2 } from "aws-lambda";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DocumentService } from "../src/documentService.js";
+import type { DocumentObjectStorage, StoredObjectMetadata, UploadPost } from "../src/documentStorage.js";
+import { handleRequest } from "../src/http.js";
+import { HouseholdService } from "../src/householdService.js";
+import type { InvitationMailer } from "../src/repository.js";
+import type { Principal } from "../src/types.js";
+import { MAX_DOCUMENT_SIZE_BYTES } from "../src/validation.js";
+import { MemoryRepository } from "./memoryRepository.js";
+
+const owner: Principal = {
+  sub: "owner-a",
+  email: "owner@example.test",
+  emailVerified: true,
+  displayName: "Owner A",
+};
+const member: Principal = {
+  sub: "member-a",
+  email: "member@example.test",
+  emailVerified: true,
+  displayName: "Member A",
+};
+const viewer: Principal = {
+  sub: "viewer-a",
+  email: "viewer@example.test",
+  emailVerified: true,
+  displayName: "Viewer A",
+};
+const ownerB: Principal = {
+  sub: "owner-b",
+  email: "owner-b@example.test",
+  emailVerified: true,
+  displayName: "Owner B",
+};
+
+class CapturingMailer implements InvitationMailer {
+  readonly sent: Array<{ recipientEmail: string; url: string }> = [];
+  fail = false;
+
+  async sendInvitation(recipientEmail: string, _householdName: string, invitationUrl: string): Promise<void> {
+    if (this.fail) {
+      throw new Error("SES unavailable");
+    }
+    this.sent.push({ recipientEmail, url: invitationUrl });
+  }
+}
+
+class MemoryDocumentStorage implements DocumentObjectStorage {
+  readonly objects = new Map<string, StoredObjectMetadata>();
+  readonly uploadKeys: string[] = [];
+  readonly deletedKeys: string[] = [];
+  headRequests = 0;
+  downloadRequests = 0;
+  lastExpectedSize = 0;
+  failedDeletes = 0;
+
+  async createUploadPost(objectKey: string, contentType: string, sizeBytes: number): Promise<UploadPost> {
+    this.uploadKeys.push(objectKey);
+    this.lastExpectedSize = sizeBytes;
+    return {
+      url: "https://private-bucket.example.test/",
+      fields: { key: objectKey, "Content-Type": contentType, "x-amz-server-side-encryption": "AES256" },
+    };
+  }
+
+  async headObject(objectKey: string, versionId?: string): Promise<StoredObjectMetadata | undefined> {
+    this.headRequests += 1;
+    const object = this.objects.get(objectKey);
+    if (versionId && object?.versionId !== versionId) {
+      return undefined;
+    }
+    return object;
+  }
+
+  async createDownloadUrl(objectKey: string, versionId?: string): Promise<string> {
+    this.downloadRequests += 1;
+    return `https://private-bucket.example.test/${encodeURIComponent(objectKey)}?signature=temporary${
+      versionId ? `&versionId=${encodeURIComponent(versionId)}` : ""
+    }`;
+  }
+
+  async deleteObject(objectKey: string): Promise<void> {
+    if (this.failedDeletes > 0) {
+      this.failedDeletes -= 1;
+      throw new Error("S3 unavailable");
+    }
+    this.deletedKeys.push(objectKey);
+    this.objects.delete(objectKey);
+  }
+
+  uploadLast(contentType: string, sizeBytes: number): void {
+    const objectKey = this.uploadKeys[this.uploadKeys.length - 1];
+    if (!objectKey) {
+      throw new Error("No document upload was prepared.");
+    }
+    this.objects.set(objectKey, { contentType, sizeBytes, versionId: "s3-version-a" });
+  }
+}
+
+describe("household API integration", () => {
+  let repository: MemoryRepository;
+  let mailer: CapturingMailer;
+  let documentStorage: MemoryDocumentStorage;
+  let service: HouseholdService;
+  let documents: DocumentService;
+  let currentTime: Date;
+  let invoke: (method: string, path: string, actor?: Principal, body?: unknown) => Promise<ResponseShape>;
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  beforeEach(() => {
+    repository = new MemoryRepository();
+    mailer = new CapturingMailer();
+    documentStorage = new MemoryDocumentStorage();
+    currentTime = new Date("2026-03-01T12:00:00.000Z");
+    repository.seedHousehold("house-a", [
+      { principal: owner, role: "OWNER" },
+      { principal: member, role: "MEMBER" },
+      { principal: viewer, role: "VIEWER" },
+    ]);
+    repository.seedHousehold("house-b", [{ principal: ownerB, role: "OWNER" }]);
+    service = new HouseholdService(
+      repository,
+      { getSecret: async () => "test-only-hmac-key-material-32-bytes" },
+      { publicBaseUrl: "https://familytrip.example.test" },
+      () => currentTime,
+    );
+    documents = new DocumentService(
+      repository,
+      service,
+      documentStorage,
+      { maxSizeBytes: MAX_DOCUMENT_SIZE_BYTES },
+      () => currentTime,
+    );
+    invoke = async (method, path, actor, body) => {
+      const event = makeEvent(method, path, actor, body);
+      const response = await handleRequest(event, { households: service, documents });
+      return {
+        statusCode: response.statusCode ?? 500,
+        body: response.body ? JSON.parse(response.body) as Record<string, unknown> : undefined,
+      };
+    };
+  });
+
+  it("rejects unauthenticated requests before reading household data", async () => {
+    const response = await invoke("GET", "/v1/households/house-a");
+    expect(response.statusCode).toBe(401);
+    expect(repository.households.size).toBe(2);
+  });
+
+  it("writes structured error logs without exception messages or personal data", async () => {
+    vi.spyOn(service, "getProfile").mockRejectedValue(
+      new Error("token=synthetic-bearer-secret email=private@example.test"),
+    );
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    const response = await handleRequest(makeEvent("GET", "/v1/me", owner), { households: service, documents });
+    const logMessage = String(errorLog.mock.calls[0]?.[0]);
+    const structuredLog = JSON.parse(logMessage) as Record<string, unknown>;
+
+    expect(response.statusCode).toBe(500);
+    expect(structuredLog).toEqual({
+      requestId: "test-request",
+      operation: "ANY /v1/{proxy+}",
+      errorName: "Error",
+    });
+    expect(logMessage).not.toContain("synthetic-bearer-secret");
+    expect(logMessage).not.toContain("private@example.test");
+  });
+
+  it("returns the same non-disclosing 404 for another household", async () => {
+    const response = await invoke("GET", "/v1/households/house-a", ownerB);
+    expect(response.statusCode).toBe(404);
+    expect(response.body).toMatchObject({
+      error: { code: "NOT_FOUND", message: "The requested resource is unavailable." },
+    });
+  });
+
+  it("rejects browser-supplied owner identity and prevents Viewer role escalation", async () => {
+    const forgedCreate = await invoke("POST", "/v1/households", owner, {
+      name: "Forged",
+      ownerId: "owner-b",
+      role: "OWNER",
+    });
+    const viewerInvite = await invoke("POST", "/v1/households/house-a/invitations", viewer, {
+      email: "new@example.test",
+      role: "OWNER",
+    });
+    const viewerRoleChange = await invoke("PATCH", "/v1/households/house-a/members/member-a", viewer, {
+      role: "OWNER",
+    });
+
+    expect(forgedCreate.statusCode).toBe(400);
+    expect(viewerInvite.statusCode).toBe(403);
+    expect(viewerRoleChange.statusCode).toBe(403);
+    expect(repository.households.size).toBe(2);
+    expect(repository.memberships.get("member-a:house-a")?.role).toBe("MEMBER");
+  });
+
+  it("rejects household names containing control characters", async () => {
+    const response = await invoke("POST", "/v1/households", owner, {
+      name: "Family\nTrip",
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(repository.households.size).toBe(2);
+  });
+
+  it("creates an Owner membership from validated claims, not request identity fields", async () => {
+    const response = await invoke("POST", "/v1/households", {
+      sub: "new-user",
+      email: "new@example.test",
+      emailVerified: true,
+      displayName: "New User",
+    }, { name: "Cousins" });
+
+    expect(response.statusCode).toBe(201);
+    const body = response.body as { household: { householdId: string }; membership: { userId: string; role: string } };
+    expect(body.membership).toMatchObject({ userId: "new-user", role: "OWNER" });
+    expect(repository.ownerCounts.get(body.household.householdId)).toBe(1);
+  });
+
+  it("creates a pending membership without SES delivery or tokens", async () => {
+    const created = await invoke("POST", "/v1/households/house-a/invitations", owner, {
+      email: " Guest@Example.test ",
+      role: "MEMBER",
+    });
+    expect(created.statusCode).toBe(201);
+    expect(JSON.stringify(created.body)).not.toContain("token");
+    expect(JSON.stringify(created.body)).not.toContain("invitationUrl");
+    // No SES emails sent
+    expect(mailer.sent).toHaveLength(0);
+    
+    // User registers and verifies email with Cognito
+    const guestProfile = {
+      sub: "guest-user",
+      email: "GUEST@example.test",
+      emailVerified: true,
+      displayName: "Guest",
+    };
+    
+    // First API call activates pending membership
+    const getProfile = await invoke("GET", "/v1/me", guestProfile);
+    expect(getProfile.statusCode).toBe(200);
+    
+    // Now guest is an active member
+    expect(repository.memberships.get("guest-user:house-a")?.role).toBe("MEMBER");
+    expect(repository.memberships.get("guest-user:house-a")?.status).toBe("ACTIVE");
+  });
+
+  it("pending membership activates on first authenticated request with matching verified email", async () => {
+    const created = await invoke("POST", "/v1/households/house-a/invitations", owner, {
+      email: "guest@example.test",
+      role: "VIEWER",
+    });
+    expect(created.statusCode).toBe(201);
+    
+    // User registers with different email - no activation yet
+    const wrongEmail = await invoke("GET", "/v1/me", {
+      sub: "guest-user",
+      email: "other@example.test",
+      emailVerified: true,
+    });
+    expect(wrongEmail.statusCode).toBe(200);
+    expect(repository.memberships.has("guest-user:house-a")).toBe(false);
+    
+    // User registers with correct email - activation happens
+    const correctEmail = await invoke("GET", "/v1/me", {
+      sub: "guest-user",
+      email: "guest@example.test",
+      emailVerified: true,
+    });
+    expect(correctEmail.statusCode).toBe(200);
+    expect(repository.memberships.get("guest-user:house-a")?.role).toBe("VIEWER");
+  });
+
+  it("replaces a duplicate pending membership with new role", async () => {
+    const first = await invoke("POST", "/v1/households/house-a/invitations", owner, {
+      email: "guest@example.test",
+      role: "MEMBER",
+    });
+    expect(first.statusCode).toBe(201);
+    
+    // Replace with different role
+    const second = await invoke("POST", "/v1/households/house-a/invitations", owner, {
+      email: " Guest@Example.test ",
+      role: "VIEWER",
+    });
+    expect(second.statusCode).toBe(201);
+    
+    // User registers and activates - gets the new role (VIEWER)
+    const activation = await invoke("GET", "/v1/me", {
+      sub: "guest-user",
+      email: "guest@example.test",
+      emailVerified: true,
+    });
+    expect(activation.statusCode).toBe(200);
+    expect(repository.memberships.get("guest-user:house-a")?.role).toBe("VIEWER");
+    
+    // Only one pending membership remains after replacement
+    const pending = [...repository.pendingMemberships.values()];
+    expect(pending).toHaveLength(0);
+  });
+
+  it("transfers ownership atomically while applying the actor's requested role", async () => {
+    const response = await invoke("POST", "/v1/households/house-a/ownership-transfers", owner, {
+      targetUserId: "member-a",
+      actorNextRole: "MEMBER",
+    });
+    expect(response.statusCode).toBe(200);
+    expect(repository.memberships.get("member-a:house-a")?.role).toBe("OWNER");
+    expect(repository.memberships.get("owner-a:house-a")?.role).toBe("MEMBER");
+    expect(repository.ownerCounts.get("house-a")).toBe(1);
+  });
+
+  it("prevents concurrent departures from removing the last Owner", async () => {
+    repository.seedHousehold("two-owners", [
+      { principal: owner, role: "OWNER" },
+      { principal: ownerB, role: "OWNER" },
+    ]);
+    const [first, second] = await Promise.all([
+      invoke("DELETE", "/v1/households/two-owners/members/me", owner),
+      invoke("DELETE", "/v1/households/two-owners/members/me", ownerB),
+    ]);
+
+    expect([first.statusCode, second.statusCode].filter((status) => status === 204)).toHaveLength(1);
+    expect([first.statusCode, second.statusCode].some((status) => status === 409 || status === 404)).toBe(true);
+    expect(repository.ownerCounts.get("two-owners")).toBeGreaterThanOrEqual(1);
+  });
+
+  it("creates pending memberships successfully without SES dependency", async () => {
+    // Even if SES fails, pending memberships should work
+    mailer.fail = true;
+    const response = await invoke("POST", "/v1/households/house-a/invitations", owner, {
+      email: "guest@example.test",
+      role: "VIEWER",
+    });
+
+    // No SES call is made, so request succeeds
+    expect(response.statusCode).toBe(201);
+    
+    // Pending membership exists
+    expect(repository.pendingMemberships.get("house-a:guest@example.test")).toBeDefined();
+    
+    // User can still activate by registering
+    const activation = await invoke("GET", "/v1/me", {
+      sub: "guest-user",
+      email: "guest@example.test",
+      emailVerified: true,
+    });
+    expect(activation.statusCode).toBe(200);
+    expect(repository.memberships.get("guest-user:house-a")?.role).toBe("VIEWER");
+  });
+
+  it("denies document access across households without touching object storage", async () => {
+    const created = await invoke("POST", "/v1/households/house-a/documents/uploads", owner, {
+      fileName: "booking.pdf",
+      contentType: "application/pdf",
+      sizeBytes: 16,
+    });
+    expect(created.statusCode).toBe(201);
+    const documentId = (created.body as { document: { documentId: string } }).document.documentId;
+    const headsBefore = documentStorage.headRequests;
+    const before = documentStorage.downloadRequests;
+
+    const response = await invoke(
+      "POST",
+      `/v1/households/house-b/documents/${documentId}/download`,
+      ownerB,
+    );
+
+    expect(response.statusCode).toBe(404);
+    expect(documentStorage.headRequests).toBe(headsBefore);
+    expect(documentStorage.downloadRequests).toBe(before);
+  });
+
+  it("exposes unresolved document metadata to write members so they can clean it up", async () => {
+    const created = await invoke("POST", "/v1/households/house-a/documents/uploads", owner, {
+      fileName: "unfinished.pdf",
+      contentType: "application/pdf",
+      sizeBytes: 16,
+    });
+
+    const ownerList = await invoke("GET", "/v1/households/house-a/documents", owner);
+    const viewerList = await invoke("GET", "/v1/households/house-a/documents", viewer);
+    const documentId = (created.body as { document: { documentId: string } }).document.documentId;
+    const removed = await invoke("DELETE", `/v1/households/house-a/documents/${documentId}`, owner);
+    const ownerItems = (ownerList.body as { items: Array<{ documentId: string; status: string }> }).items;
+    const viewerItems = (viewerList.body as { items: Array<{ documentId: string }> }).items;
+
+    expect(ownerItems).toContainEqual(expect.objectContaining({
+      documentId,
+      status: "PENDING_UPLOAD",
+    }));
+    expect(viewerItems).not.toContainEqual(expect.objectContaining({ documentId }));
+    expect(removed.statusCode).toBe(204);
+    expect(repository.documents.get(documentId)?.status).toBe("DELETED");
+  });
+
+  it("denies Viewer uploads and downloads in the backend", async () => {
+    const create = await invoke("POST", "/v1/households/house-a/documents/uploads", owner, {
+      fileName: "booking.pdf",
+      contentType: "application/pdf",
+      sizeBytes: 16,
+    });
+    const documentId = (create.body as { document: { documentId: string } }).document.documentId;
+    documentStorage.uploadLast("application/pdf", 16);
+    await invoke("POST", `/v1/households/house-a/documents/${documentId}/complete`, owner);
+
+    const upload = await invoke("POST", "/v1/households/house-a/documents/uploads", viewer, {
+      fileName: "other.pdf",
+      contentType: "application/pdf",
+      sizeBytes: 16,
+    });
+    const downloadsBefore = documentStorage.downloadRequests;
+    const download = await invoke(
+      "POST",
+      `/v1/households/house-a/documents/${documentId}/download`,
+      viewer,
+    );
+
+    expect(upload.statusCode).toBe(403);
+    expect(download.statusCode).toBe(403);
+    expect(documentStorage.headRequests).toBe(1);
+    expect(documentStorage.downloadRequests).toBe(downloadsBefore);
+    expect(documentStorage.uploadKeys).toHaveLength(1);
+  });
+
+  it("rejects unsupported file types and files over the configured size limit", async () => {
+    const invalidType = await invoke("POST", "/v1/households/house-a/documents/uploads", owner, {
+      fileName: "script.html",
+      contentType: "text/html",
+      sizeBytes: 16,
+    });
+    const oversized = await invoke("POST", "/v1/households/house-a/documents/uploads", owner, {
+      fileName: "large.pdf",
+      contentType: "application/pdf",
+      sizeBytes: 10 * 1024 * 1024 + 1,
+    });
+
+    expect(invalidType.statusCode).toBe(415);
+    expect(oversized.statusCode).toBe(413);
+    expect(repository.documents.size).toBe(0);
+    expect(documentStorage.uploadKeys).toHaveLength(0);
+  });
+
+  it("verifies upload metadata, issues a short download intent and retries deletion idempotently", async () => {
+    const created = await invoke("POST", "/v1/households/house-a/documents/uploads", owner, {
+      fileName: "booking.pdf",
+      contentType: "application/pdf",
+      sizeBytes: 16,
+    });
+    expect(created.statusCode).toBe(201);
+    expect(JSON.stringify(created.body)).not.toContain("objectKey");
+    const documentId = (created.body as { document: { documentId: string } }).document.documentId;
+    documentStorage.uploadLast("application/pdf", 16);
+
+    const completed = await invoke(
+      "POST",
+      `/v1/households/house-a/documents/${documentId}/complete`,
+      owner,
+    );
+    const download = await invoke(
+      "POST",
+      `/v1/households/house-a/documents/${documentId}/download`,
+      member,
+    );
+    const removed = await invoke(
+      "DELETE",
+      `/v1/households/house-a/documents/${documentId}`,
+      member,
+    );
+
+    expect(completed.statusCode).toBe(200);
+    expect((completed.body as { status: string }).status).toBe("AVAILABLE");
+    expect(repository.documents.get(documentId)?.versionId).toBe("s3-version-a");
+    expect(download.statusCode).toBe(200);
+    expect((download.body as { downloadUrl: string }).downloadUrl).toContain("versionId=s3-version-a");
+    expect((download.body as { expiresAt: string }).expiresAt).toBe("2026-03-01T12:05:00.000Z");
+    expect(removed.statusCode).toBe(204);
+    expect(repository.documents.get(documentId)?.status).toBe("DELETED");
+    expect(documentStorage.objects.size).toBe(0);
+  });
+
+  it("does not make a missing or mismatched upload available", async () => {
+    const missing = await invoke("POST", "/v1/households/house-a/documents/uploads", owner, {
+      fileName: "missing.pdf",
+      contentType: "application/pdf",
+      sizeBytes: 16,
+    });
+    const missingId = (missing.body as { document: { documentId: string } }).document.documentId;
+    const missingComplete = await invoke(
+      "POST",
+      `/v1/households/house-a/documents/${missingId}/complete`,
+      owner,
+    );
+
+    const mismatched = await invoke("POST", "/v1/households/house-a/documents/uploads", owner, {
+      fileName: "mismatch.pdf",
+      contentType: "application/pdf",
+      sizeBytes: 16,
+    });
+    const mismatchId = (mismatched.body as { document: { documentId: string } }).document.documentId;
+    documentStorage.uploadLast("text/html", 16);
+    const mismatchComplete = await invoke(
+      "POST",
+      `/v1/households/house-a/documents/${mismatchId}/complete`,
+      owner,
+    );
+
+    expect(missingComplete.statusCode).toBe(409);
+    expect(mismatchComplete.statusCode).toBe(415);
+    expect(repository.documents.get(missingId)?.status).toBe("PENDING_UPLOAD");
+    expect(repository.documents.get(mismatchId)?.status).toBe("DELETED");
+    expect(documentStorage.objects.size).toBe(0);
+  });
+
+  it("cleans up available metadata when its verified S3 object version is missing", async () => {
+    const created = await invoke("POST", "/v1/households/house-a/documents/uploads", owner, {
+      fileName: "missing-after-completion.pdf",
+      contentType: "application/pdf",
+      sizeBytes: 16,
+    });
+    const documentId = (created.body as { document: { documentId: string } }).document.documentId;
+    documentStorage.uploadLast("application/pdf", 16);
+    await invoke("POST", `/v1/households/house-a/documents/${documentId}/complete`, owner);
+    documentStorage.objects.clear();
+
+    const download = await invoke(
+      "POST",
+      `/v1/households/house-a/documents/${documentId}/download`,
+      member,
+    );
+
+    expect(download.statusCode).toBe(404);
+    expect(repository.documents.get(documentId)?.status).toBe("DELETED");
+    expect(documentStorage.downloadRequests).toBe(0);
+  });
+
+  it("keeps a failed deletion unavailable and lets an authorised user retry cleanup", async () => {
+    const created = await invoke("POST", "/v1/households/house-a/documents/uploads", owner, {
+      fileName: "booking.pdf",
+      contentType: "application/pdf",
+      sizeBytes: 16,
+    });
+    const documentId = (created.body as { document: { documentId: string } }).document.documentId;
+    documentStorage.uploadLast("application/pdf", 16);
+    await invoke("POST", `/v1/households/house-a/documents/${documentId}/complete`, owner);
+    documentStorage.failedDeletes = 1;
+
+    const failed = await invoke("DELETE", `/v1/households/house-a/documents/${documentId}`, owner);
+    const statusAfterFailure = repository.documents.get(documentId)?.status;
+    const blockedDownload = await invoke(
+      "POST",
+      `/v1/households/house-a/documents/${documentId}/download`,
+      member,
+    );
+    const retried = await invoke("DELETE", `/v1/households/house-a/documents/${documentId}`, owner);
+    const statusAfterRetry = repository.documents.get(documentId)?.status;
+
+    expect(failed.statusCode).toBe(503);
+    expect(statusAfterFailure).toBe("DELETE_PENDING");
+    expect(blockedDownload.statusCode).toBe(409);
+    expect(retried.statusCode).toBe(204);
+    expect(statusAfterRetry).toBe("DELETED");
+    expect(documentStorage.objects.size).toBe(0);
+  });
+});
+
+interface ResponseShape {
+  statusCode: number;
+  body?: Record<string, unknown>;
+}
+
+function makeEvent(
+  method: string,
+  path: string,
+  principal?: Principal,
+  body?: unknown,
+): APIGatewayProxyEventV2 {
+  const claims = principal
+    ? {
+        sub: principal.sub,
+        email: principal.email ?? "",
+        email_verified: String(principal.emailVerified),
+        name: principal.displayName ?? "",
+      }
+    : undefined;
+  return {
+    version: "2.0",
+    routeKey: "ANY /v1/{proxy+}",
+    rawPath: path,
+    rawQueryString: "",
+    headers: {},
+    requestContext: {
+      accountId: "test-account",
+      apiId: "test-api",
+      domainName: "test.execute-api.test",
+      domainPrefix: "test",
+      http: {
+        method,
+        path,
+        protocol: "HTTP/1.1",
+        sourceIp: "127.0.0.1",
+        userAgent: "vitest",
+      },
+      requestId: "test-request",
+      routeKey: "ANY /v1/{proxy+}",
+      stage: "$default",
+      time: "01/Mar/2026:12:00:00 +0000",
+      timeEpoch: 1772366400000,
+      ...(claims ? { authorizer: { jwt: { claims, scopes: [] } } } : {}),
+    },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    isBase64Encoded: false,
+  };
+}

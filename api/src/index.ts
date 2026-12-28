@@ -1,0 +1,46 @@
+﻿import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
+import { SecretsManagerClient } from "@aws-sdk/client-secrets-manager";
+import { S3Client } from "@aws-sdk/client-s3";
+import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
+import type { APIGatewayProxyEventV2, APIGatewayProxyStructuredResultV2 } from "aws-lambda";
+import { SecretsManagerEmailKeyProvider } from "./awsAdapters.js";
+import { DocumentService } from "./documentService.js";
+import { S3DocumentObjectStorage } from "./documentStorage.js";
+import { DynamoHouseholdRepository } from "./dynamoRepository.js";
+import { handleRequest } from "./http.js";
+import { HouseholdService } from "./householdService.js";
+
+const region = requiredEnvironment("AWS_REGION");
+const tableName = requiredEnvironment("DYNAMODB_TABLE_NAME");
+const secretArn = requiredEnvironment("INVITATION_HMAC_SECRET_ARN");
+const publicBaseUrl = requiredEnvironment("FRONTEND_BASE_URL");
+const documentsBucketName = requiredEnvironment("DOCUMENTS_BUCKET_NAME");
+const documentMaxSizeBytes = Number(requiredEnvironment("DOCUMENT_MAX_SIZE_BYTES"));
+if (!Number.isSafeInteger(documentMaxSizeBytes) || documentMaxSizeBytes < 1) {
+  throw new Error("DOCUMENT_MAX_SIZE_BYTES must be a positive whole number.");
+}
+
+const dynamo = DynamoDBDocumentClient.from(new DynamoDBClient({ region }), {
+  marshallOptions: { removeUndefinedValues: true },
+});
+const repository = new DynamoHouseholdRepository(dynamo, tableName);
+const emailKeyProvider = new SecretsManagerEmailKeyProvider(new SecretsManagerClient({ region }), secretArn);
+const households = new HouseholdService(repository, emailKeyProvider, { publicBaseUrl });
+const documentStorage = new S3DocumentObjectStorage(new S3Client({ region }), documentsBucketName);
+const documents = new DocumentService(repository, households, documentStorage, {
+  maxSizeBytes: documentMaxSizeBytes,
+});
+
+export async function handler(
+  event: APIGatewayProxyEventV2,
+): Promise<APIGatewayProxyStructuredResultV2> {
+  return handleRequest(event, { households, documents });
+}
+
+function requiredEnvironment(name: string): string {
+  const value = process.env[name];
+  if (!value) {
+    throw new Error(`Missing required environment variable: ${name}`);
+  }
+  return value;
+}

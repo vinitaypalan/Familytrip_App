@@ -1,0 +1,97 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: FamilyTrip single-table DynamoDB model with sparse household and inviter indexes.
+Parameters:
+  EnvironmentName:
+    Type: String
+    AllowedPattern: "^[a-z][a-z0-9-]{0,9}$"
+  DataDeletionProtectionEnabled:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+Conditions:
+  EnableDataDeletionProtection: !Equals
+    - !Ref DataDeletionProtectionEnabled
+    - "true"
+Resources:
+  FamilyTripData:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub familytrip-${EnvironmentName}-data
+      BillingMode: PAY_PER_REQUEST
+      TableClass: STANDARD
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: GSI1PK
+          AttributeType: S
+        - AttributeName: GSI1SK
+          AttributeType: S
+        - AttributeName: GSI2PK
+          AttributeType: S
+        - AttributeName: GSI2SK
+          AttributeType: S
+        - AttributeName: DeletionExpiryMarker
+          AttributeType: S
+        - AttributeName: deletionExpiresAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: HouseholdResourceIndex
+          KeySchema:
+            - AttributeName: GSI1PK
+              KeyType: HASH
+            - AttributeName: GSI1SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: KEYS_ONLY
+        - IndexName: InviterPendingInvitationIndex
+          KeySchema:
+            - AttributeName: GSI2PK
+              KeyType: HASH
+            - AttributeName: GSI2SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: KEYS_ONLY
+        - IndexName: DeletionPendingHouseholdsIndex
+          KeySchema:
+            - AttributeName: DeletionExpiryMarker
+              KeyType: HASH
+            - AttributeName: deletionExpiresAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: KEYS_ONLY
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: ttlAt
+        Enabled: true
+      DeletionProtectionEnabled: !If
+        - EnableDataDeletionProtection
+        - true
+        - false
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: alias/aws/dynamodb
+      Tags:
+        - Key: Project
+          Value: FamilyTrip
+        - Key: Environment
+          Value: !Ref EnvironmentName
+Outputs:
+  DataTableName:
+    Description: DynamoDB table name used by the API Lambda.
+    Value: !Ref FamilyTripData
+  DataTableArn:
+    Description: DynamoDB table ARN used to scope Lambda permissions.
+    Value: !GetAtt FamilyTripData.Arn
